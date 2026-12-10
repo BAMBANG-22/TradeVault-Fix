@@ -360,8 +360,8 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
         createdAt: new Date().toISOString(),
         mode: 'OFFLINE_LOCAL',
         content: tr(
-          'Maaf, koneksi lagi sedikit tersendat. Coba kirim ulang sebentar lagi ya.',
-          'Sorry, the connection hiccupped for a moment. Please try sending again.'
+          'Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau. Coba kirim ulang sebentar lagi ya.',
+          'Sorry, I’m unable to give you the answer you’re looking for right now. Please try again in a moment.'
         ),
       };
       setMessages((prev) => [...prev, fallbackErr]);

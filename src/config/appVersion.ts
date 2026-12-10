@@ -19,10 +19,10 @@ declare const __BUILD_RUN_NUMBER__: string | undefined;
 declare const __TESSERACT_VERSION__: string | undefined;
 declare const __TESSERACT_CORE_VERSION__: string | undefined;
 
-export const APP_VERSION = '1.5.0';
-export const APP_CHANGE_CODE = 'VLO-2611-ALF14';
-export const APP_RELEASE_DATE = '2026-11-26';
-export const OCR_PIPELINE_VERSION = 'offline-mt5-ocr-v3.2-lossless-png';
+export const APP_VERSION = '1.5.1';
+export const APP_CHANGE_CODE = 'VLO-2612-ALF15';
+export const APP_RELEASE_DATE = '2026-12-01';
+export const OCR_PIPELINE_VERSION = 'offline-mt5-ocr-v3.3-precision-digits';
 
 export const BUILD_GIT_SHA: string =
   typeof __BUILD_GIT_SHA__ !== 'undefined' && __BUILD_GIT_SHA__ ? __BUILD_GIT_SHA__ : 'dev-local';
@@ -71,6 +71,15 @@ export function getAppBuildIdentity(): AppBuildIdentity {
 }
 
 export const APP_VERSION_HISTORY: AppVersionEntry[] = [
+  {
+    version: '1.5.1',
+    changeCode: 'VLO-2612-ALF15',
+    date: '2026-12-01',
+    titleId: "Trade News Medium-Impact Movers, Tanya AI Context & OpenRouter Gemma 4",
+    titleEn: "Trade News Medium-Impact Movers, Tanya AI Context & OpenRouter Gemma 4",
+    summaryId: "Menambahkan penggerak pasar Medium-Impact (ISM/JOLTS) ke Trade News, isolasi konteks berita vs jurnal di Tanya AI, pemahaman bahasa santai & jawaban jujur tanpa dump data, pesan kegagalan orang pertama, serta update model gratis OpenRouter ke Gemma 4 & auto-router.",
+    summaryEn: "Menambahkan penggerak pasar Medium-Impact (ISM/JOLTS) ke Trade News, isolasi konteks berita vs jurnal di Tanya AI, pemahaman bahasa santai & jawaban jujur tanpa dump data, pesan kegagalan orang pertama, serta update model gratis OpenRouter ke Gemma 4 & auto-router.",
+  },
   {
     version: '1.5.0',
     changeCode: 'VLO-2611-ALF14',

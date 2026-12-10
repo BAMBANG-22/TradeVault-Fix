@@ -181,6 +181,8 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
       }
     }
 
+    const hasActiveLedger = Array.isArray(settings.capitalTransactions);
+
     onSave({
       ...formData,
       startingBalance: nextRootStartingBalance,
@@ -191,9 +193,17 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
         Number.isFinite(parsedRisk) && parsedRisk > 0 ? parsedRisk : settings.defaultRiskPercent || 1.0,
       targetMonthlyReturnPercent:
         Number.isFinite(parsedTarget) && parsedTarget >= 0 ? parsedTarget : 0,
-      totalDeposits: Number.isFinite(parsedDeposits) && parsedDeposits >= 0 ? parsedDeposits : 0,
-      totalWithdrawals:
-        Number.isFinite(parsedWithdrawals) && parsedWithdrawals >= 0 ? parsedWithdrawals : 0,
+      capitalTransactions: hasActiveLedger ? settings.capitalTransactions : undefined,
+      totalDeposits: hasActiveLedger
+        ? settings.totalDeposits ?? 0
+        : Number.isFinite(parsedDeposits) && parsedDeposits >= 0
+        ? parsedDeposits
+        : 0,
+      totalWithdrawals: hasActiveLedger
+        ? settings.totalWithdrawals ?? 0
+        : Number.isFinite(parsedWithdrawals) && parsedWithdrawals >= 0
+        ? parsedWithdrawals
+        : 0,
     });
     onClose();
   };
@@ -792,6 +802,15 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
             {/* CATEGORY: ADJUSTMENTS */}
             {activeCategory === 'adjustments' && (
               <div className="space-y-4">
+                {Array.isArray(settings.capitalTransactions) && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                    {tr(
+                      'Total Deposit & Penarikan (WD) saat ini dihitung otomatis dari riwayat Arus Dana di menu navigasi atas agar tercatat per tanggal dan akun.',
+                      'Total Deposits & Withdrawals are automatically synced from your Cashflow ledger in the navigation menu so every entry keeps its date and account.'
+                    )}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className={labelClass}>
@@ -802,6 +821,7 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
                       step="any"
                       min="0"
                       placeholder="0"
+                      disabled={Array.isArray(settings.capitalTransactions)}
                       value={numericInputs.totalDeposits}
                       onChange={(e) => {
                         const clean = sanitizeNumericString(e.target.value);
@@ -812,7 +832,9 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
                           totalDeposits: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0,
                         }));
                       }}
-                      className={inputClass}
+                      className={`${inputClass} ${
+                        Array.isArray(settings.capitalTransactions) ? 'opacity-65 cursor-not-allowed' : ''
+                      }`}
                     />
                   </div>
 
@@ -825,6 +847,7 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
                       step="any"
                       min="0"
                       placeholder="0"
+                      disabled={Array.isArray(settings.capitalTransactions)}
                       value={numericInputs.totalWithdrawals}
                       onChange={(e) => {
                         const clean = sanitizeNumericString(e.target.value);
@@ -835,7 +858,9 @@ export const TradingPreferencesModal: React.FC<TradingPreferencesModalProps> = (
                           totalWithdrawals: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0,
                         }));
                       }}
-                      className={inputClass}
+                      className={`${inputClass} ${
+                        Array.isArray(settings.capitalTransactions) ? 'opacity-65 cursor-not-allowed' : ''
+                      }`}
                     />
                   </div>
                 </div>

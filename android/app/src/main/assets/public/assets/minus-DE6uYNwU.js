@@ -1,0 +1,1 @@
+import{on as e}from"./jsx-runtime-C4LYKN9d.js";var t=e(`minus`,[[`path`,{d:`M5 12h14`,key:`1ays0h`}]]);export{t};

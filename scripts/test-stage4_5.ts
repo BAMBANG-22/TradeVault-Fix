@@ -176,21 +176,23 @@ async function runStage45Tests() {
   // -------------------------------------------------------------------
   clearSessionSyncCaches();
   const sampleBase64 = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
-  const userAPath = 'user-a-uuid/TRD-100_1700000000_abc123.jpg';
+  const userAUuid = '11111111-1111-4111-8111-111111111111';
+  const userBUuid = '22222222-2222-4222-8222-222222222222';
+  const userAPath = `${userAUuid}/TRD-100_1700000000_abc123.jpg`;
 
-  setCachedUploadedScreenshotPath('user-a-uuid', 'TRD-100', sampleBase64, userAPath);
+  setCachedUploadedScreenshotPath(userAUuid, 'TRD-100', sampleBase64, userAPath);
   registerKnownTradeUuid('CUSTOM-LONG-ID-USER-A-99999', '11111111-2222-4333-8444-555555555555');
 
-  // Same user ('user-a-uuid') can read its own cached screenshot
+  // Same user (userAUuid) can read its own cached screenshot
   assert.strictEqual(
-    getCachedBase64ForStoragePath(userAPath, 'user-a-uuid'),
+    getCachedBase64ForStoragePath(userAPath, userAUuid),
     sampleBase64,
     'User A should be able to access its own cached screenshot'
   );
 
-  // Different user ('user-b-uuid') MUST NOT be able to read User A's cached screenshot even before cache clear
+  // Different user (userBUuid) MUST NOT be able to read User A's cached screenshot even before cache clear
   assert.strictEqual(
-    getCachedBase64ForStoragePath(userAPath, 'user-b-uuid'),
+    getCachedBase64ForStoragePath(userAPath, userBUuid),
     undefined,
     'User B must be blocked from reading User A screenshot from base64ByStoragePathCache'
   );
@@ -203,7 +205,7 @@ async function runStage45Tests() {
     'base64ByStoragePathCache must be empty after clearSessionSyncCaches()'
   );
   assert.strictEqual(
-    getCachedUploadedScreenshotPath('user-a-uuid', 'TRD-100', sampleBase64),
+    getCachedUploadedScreenshotPath(userAUuid, 'TRD-100', sampleBase64),
     undefined,
     'screenshotUploadCache must be empty after clearSessionSyncCaches()'
   );

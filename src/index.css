@@ -200,6 +200,7 @@ html.light ::-webkit-scrollbar-thumb:hover {
 
 .text-editorial-justify {
   text-align: justify;
+  text-justify: inter-word;
   text-align-last: left;
   -webkit-hyphens: auto;
   hyphens: auto;

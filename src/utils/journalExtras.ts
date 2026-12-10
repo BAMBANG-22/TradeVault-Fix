@@ -1,5 +1,10 @@
 import { Trade, PeriodicReview, TradingAccount, PlaybookSetup } from '../types/trade';
-import { AppSettings, DEFAULT_PLAYBOOKS, DEFAULT_PRE_TRADE_CHECKLIST } from '../types/settings';
+import {
+  AppSettings,
+  CapitalTransaction,
+  DEFAULT_PLAYBOOKS,
+  DEFAULT_PRE_TRADE_CHECKLIST,
+} from '../types/settings';
 import {
   calculatePerformance,
   extractTradeLocalDateKey,
@@ -489,19 +494,172 @@ export function filterTradesByAccount(
   });
 }
 
+export function filterCapitalTransactionsByAccount(
+  transactions: CapitalTransaction[] | undefined,
+  activeAccountId?: string
+): CapitalTransaction[] {
+  const list = Array.isArray(transactions) ? transactions : [];
+  const filtered =
+    !activeAccountId || activeAccountId === 'ALL'
+      ? list
+      : list.filter((tx) => (tx.accountId || PRIMARY_ACCOUNT_ID) === activeAccountId);
+
+  return [...filtered].sort((a, b) => {
+    const diff = new Date(b.dateTime).getTime() - new Date(a.dateTime).getTime();
+    if (diff !== 0) return diff;
+    return (b.id || '').localeCompare(a.id || '');
+  });
+}
+
+export function summarizeCapitalTransactions(
+  settings: AppSettings,
+  activeAccountId?: string
+): {
+  transactions: CapitalTransaction[];
+  totalDeposits: number;
+  totalWithdrawals: number;
+  netCashflow: number;
+  usesLedger: boolean;
+} {
+  const hasLedger = Array.isArray(settings.capitalTransactions);
+  if (hasLedger) {
+    const scopedTxs = filterCapitalTransactionsByAccount(
+      settings.capitalTransactions,
+      activeAccountId
+    );
+    let totalDeposits = 0;
+    let totalWithdrawals = 0;
+    for (const tx of scopedTxs) {
+      const amt = Number.isFinite(tx.amount) && tx.amount > 0 ? tx.amount : 0;
+      if (tx.type === 'DEPOSIT') totalDeposits += amt;
+      else if (tx.type === 'WITHDRAWAL') totalWithdrawals += amt;
+    }
+    const roundedDep = Math.round((totalDeposits + Number.EPSILON) * 100) / 100;
+    const roundedWd = Math.round((totalWithdrawals + Number.EPSILON) * 100) / 100;
+    return {
+      transactions: scopedTxs,
+      totalDeposits: roundedDep,
+      totalWithdrawals: roundedWd,
+      netCashflow: Math.round((roundedDep - roundedWd + Number.EPSILON) * 100) / 100,
+      usesLedger: true,
+    };
+  }
+
+  // Legacy manual adjustment fallback (when ledger hasn't been initialized yet)
+  const isAllOrPrimary =
+    !activeAccountId || activeAccountId === 'ALL' || activeAccountId === PRIMARY_ACCOUNT_ID;
+  const legacyDeposits =
+    isAllOrPrimary && Number.isFinite(settings.totalDeposits) && (settings.totalDeposits || 0) > 0
+      ? Math.round(((settings.totalDeposits as number) + Number.EPSILON) * 100) / 100
+      : 0;
+  const legacyWithdrawals =
+    isAllOrPrimary &&
+    Number.isFinite(settings.totalWithdrawals) &&
+    (settings.totalWithdrawals || 0) > 0
+      ? Math.round(((settings.totalWithdrawals as number) + Number.EPSILON) * 100) / 100
+      : 0;
+
+  return {
+    transactions: [],
+    totalDeposits: legacyDeposits,
+    totalWithdrawals: legacyWithdrawals,
+    netCashflow: Math.round((legacyDeposits - legacyWithdrawals + Number.EPSILON) * 100) / 100,
+    usesLedger: false,
+  };
+}
+
+/**
+ * Ensures any legacy lump-sum totalDeposits/totalWithdrawals are preserved as initial baseline entries
+ * the first time the timestamped CapitalTransaction ledger is written to, then recomputes cumulative totals.
+ */
+export function buildUpdatedCapitalSettings(
+  settings: AppSettings,
+  updater: (currentLedger: CapitalTransaction[]) => CapitalTransaction[],
+  nowIso: string = new Date().toISOString().slice(0, 16)
+): AppSettings {
+  let baseLedger: CapitalTransaction[] = [];
+  if (Array.isArray(settings.capitalTransactions)) {
+    baseLedger = [...settings.capitalTransactions];
+  } else {
+    const legacyDep =
+      Number.isFinite(settings.totalDeposits) && (settings.totalDeposits || 0) > 0
+        ? Math.round(((settings.totalDeposits as number) + Number.EPSILON) * 100) / 100
+        : 0;
+    const legacyWd =
+      Number.isFinite(settings.totalWithdrawals) && (settings.totalWithdrawals || 0) > 0
+        ? Math.round(((settings.totalWithdrawals as number) + Number.EPSILON) * 100) / 100
+        : 0;
+
+    if (legacyDep > 0) {
+      baseLedger.push({
+        id: 'CF-LEGACY-DEP',
+        type: 'DEPOSIT',
+        amount: legacyDep,
+        dateTime: nowIso,
+        accountId: PRIMARY_ACCOUNT_ID,
+        note: 'Saldo Deposit Awal (Migrasi)',
+        createdAt: new Date().toISOString(),
+      });
+    }
+    if (legacyWd > 0) {
+      baseLedger.push({
+        id: 'CF-LEGACY-WD',
+        type: 'WITHDRAWAL',
+        amount: legacyWd,
+        dateTime: nowIso,
+        accountId: PRIMARY_ACCOUNT_ID,
+        note: 'Penarikan Awal (Migrasi)',
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  const nextLedger = updater(baseLedger);
+  let sumDeposits = 0;
+  let sumWithdrawals = 0;
+  for (const tx of nextLedger) {
+    const amt = Number.isFinite(tx.amount) && tx.amount > 0 ? tx.amount : 0;
+    if (tx.type === 'DEPOSIT') sumDeposits += amt;
+    else if (tx.type === 'WITHDRAWAL') sumWithdrawals += amt;
+  }
+
+  return {
+    ...settings,
+    capitalTransactions: nextLedger,
+    totalDeposits: Math.round((sumDeposits + Number.EPSILON) * 100) / 100,
+    totalWithdrawals: Math.round((sumWithdrawals + Number.EPSILON) * 100) / 100,
+  };
+}
+
 export function resolveAccountScopedSettings(
   settings: AppSettings,
   activeAccountId?: string
 ): AppSettings {
+  const cashflow = summarizeCapitalTransactions(settings, activeAccountId);
   if (!activeAccountId || activeAccountId === 'ALL') {
-    return settings;
+    return {
+      ...settings,
+      capitalTransactions: cashflow.usesLedger ? cashflow.transactions : settings.capitalTransactions,
+      totalDeposits: cashflow.totalDeposits,
+      totalWithdrawals: cashflow.totalWithdrawals,
+    };
   }
   const accounts = resolveConfiguredAccounts(settings);
   const matched = accounts.find((a) => a.id === activeAccountId);
-  if (!matched) return settings;
+  if (!matched) {
+    return {
+      ...settings,
+      capitalTransactions: cashflow.usesLedger ? cashflow.transactions : settings.capitalTransactions,
+      totalDeposits: cashflow.totalDeposits,
+      totalWithdrawals: cashflow.totalWithdrawals,
+    };
+  }
   return {
     ...settings,
     startingBalance: matched.startingBalance,
+    capitalTransactions: cashflow.usesLedger ? cashflow.transactions : settings.capitalTransactions,
+    totalDeposits: cashflow.totalDeposits,
+    totalWithdrawals: cashflow.totalWithdrawals,
   };
 }
 

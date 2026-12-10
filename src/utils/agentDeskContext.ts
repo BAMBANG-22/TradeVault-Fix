@@ -34,6 +34,9 @@ import {
   nativeAwarePostJson,
 } from './apiConfig';
 import {
+  isFedSpeechEvent,
+  isPrimaryHighImpactEvent,
+  isRelevantUsdMacroEvent,
   loadLocalCachedCmeFedWatchSync,
   loadLocalCachedFundamentalGoldSnapshotSync,
   loadLocalCachedMacroSnapshotSync,
@@ -725,9 +728,15 @@ export async function syncAgentDeskLiveContext(options?: {
   const fundamental = loadLocalCachedFundamentalGoldSnapshotSync();
   const polymarket = loadCachedPolymarketMacroSnapshot();
 
+  const todayLocalKey = getTodayLocalDateKey();
+  const macroAnalyzedLocalKey = macro?.analyzedAt
+    ? getTodayLocalDateKey(new Date(macro.analyzedAt))
+    : '';
+  const macroCrossedMidnight = Boolean(macro && macroAnalyzedLocalKey && macroAnalyzedLocalKey !== todayLocalKey);
+
   const needMacro =
     Boolean(options?.syncMarketFeeds) &&
-    (!macro || isTimestampStale(macro.analyzedAt, MACRO_AUTO_SYNC_MAX_AGE_MS));
+    (!macro || macroCrossedMidnight || isTimestampStale(macro.analyzedAt, MACRO_AUTO_SYNC_MAX_AGE_MS));
   const needFundamental =
     Boolean(options?.syncMarketFeeds) &&
     (!fundamental || isTimestampStale(fundamental.analyzedAt, FUNDAMENTAL_AUTO_SYNC_MAX_AGE_MS));
@@ -1707,44 +1716,85 @@ export function buildAgentDeskContext(
     [...allDailyGrowth].reverse().find((d) => d.date < todayDateKey) || null;
   const latestActiveDay = allDailyGrowth.length > 0 ? allDailyGrowth[allDailyGrowth.length - 1] : null;
 
+  const querySyncCheck = options?.message ? classifyClientSyncNeed(options.message) : null;
+  const msgLowerForScope = (options?.message || '').toLowerCase();
+  const hasExplicitJournalIntentInMsg = Boolean(
+    options?.message &&
+      /\b(jurnal|journal|trade\s+(?:saya|ku|aku|kemarin|kemaren|hari\s+ini|tgl|tanggal|minggu|bulan|tadi|malam)|evaluasi|audit|rekap|profit|loss|rugi|win\s?rate|profit\s?factor|drawdown|dd|equity|saldo|balance|lot|risiko|risk|posisi|open|planned|hit\s*tp|hit\s*sl|manual\s*close|close\s*manual|rasio|rr|r[\s-]?multiple|disiplin|kebiasaan|bocor|kesalahan|mistake|emosi|checklist|playbook|grow|growth|selisih|compound|monte\s?carlo|simulasi|kalkulator)\b/i.test(
+        msgLowerForScope
+      )
+  );
+  const hasExplicitMacroIntentInMsg = Boolean(
+    options?.message &&
+      (querySyncCheck?.needsMarket ||
+        /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|powell|polymarket|dxy|yield|us10y|us02y|usoil|oil|cycle|siklus|confluence|astronacci|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|kalender\s+ekonomi|jadwal\s+news)\b/i.test(
+          msgLowerForScope
+        ))
+  );
+  const queryTopicScope:
+    | 'PURE_MACRO_NEWS'
+    | 'LIVE_PRICE'
+    | 'PURE_JOURNAL_OR_APP'
+    | 'MARKET_AND_JOURNAL'
+    | 'CASUAL_OR_GENERAL' =
+    querySyncCheck?.intentKind === 'LIVE_PRICE_CHECK'
+      ? 'LIVE_PRICE'
+      : querySyncCheck?.intentKind === 'SMALL_TALK' || querySyncCheck?.intentKind === 'OUT_OF_SCOPE'
+      ? 'CASUAL_OR_GENERAL'
+      : hasExplicitMacroIntentInMsg && !hasExplicitJournalIntentInMsg
+      ? 'PURE_MACRO_NEWS'
+      : hasExplicitMacroIntentInMsg && hasExplicitJournalIntentInMsg
+      ? 'MARKET_AND_JOURNAL'
+      : hasExplicitJournalIntentInMsg
+      ? 'PURE_JOURNAL_OR_APP'
+      : options?.message
+      ? 'CASUAL_OR_GENERAL'
+      : 'PURE_JOURNAL_OR_APP';
+
   // Smart Conversational Period Resolver: scans current message FIRST, then last 4 history turns!
+  // Do NOT inject latestActiveDay (e.g. last night's trade) when user is purely asking about macro news or casual talk.
   let focusedPeriod: ReturnType<typeof summarizeMicroPeriod> | null = null;
-  const currentMsgDate = options?.message ? parseDateRangeFromText(options.message, nowDate) : null;
-  if (currentMsgDate) {
-    focusedPeriod = summarizeMicroPeriod(
-      currentMsgDate.label,
-      currentMsgDate.startDate,
-      currentMsgDate.endDate,
-      'current_message',
-      allMicroClosedChrono,
-      startingBal
-    );
-  } else if (Array.isArray(options?.history) && options.history.length > 0) {
-    const recentTurns = options.history.slice(-4).reverse();
-    for (const turn of recentTurns) {
-      const histDate = parseDateRangeFromText(turn.content, nowDate);
-      if (histDate) {
-        focusedPeriod = summarizeMicroPeriod(
-          histDate.label,
-          histDate.startDate,
-          histDate.endDate,
-          'conversation_history',
-          allMicroClosedChrono,
-          startingBal
-        );
-        break;
+  const shouldResolveJournalPeriod =
+    queryTopicScope !== 'PURE_MACRO_NEWS' && queryTopicScope !== 'CASUAL_OR_GENERAL' && queryTopicScope !== 'LIVE_PRICE';
+
+  if (shouldResolveJournalPeriod) {
+    const currentMsgDate = options?.message ? parseDateRangeFromText(options.message, nowDate) : null;
+    if (currentMsgDate) {
+      focusedPeriod = summarizeMicroPeriod(
+        currentMsgDate.label,
+        currentMsgDate.startDate,
+        currentMsgDate.endDate,
+        'current_message',
+        allMicroClosedChrono,
+        startingBal
+      );
+    } else if (Array.isArray(options?.history) && options.history.length > 0) {
+      const recentTurns = options.history.slice(-4).reverse();
+      for (const turn of recentTurns) {
+        const histDate = parseDateRangeFromText(turn.content, nowDate);
+        if (histDate) {
+          focusedPeriod = summarizeMicroPeriod(
+            histDate.label,
+            histDate.startDate,
+            histDate.endDate,
+            'conversation_history',
+            allMicroClosedChrono,
+            startingBal
+          );
+          break;
+        }
       }
     }
-  }
-  if (!focusedPeriod && latestActiveDay) {
-    focusedPeriod = summarizeMicroPeriod(
-      `Hari Trading Aktif Terakhir (${formatReadableIndonesianDate(latestActiveDay.date)})`,
-      latestActiveDay.date,
-      latestActiveDay.date,
-      'default_latest_active_day',
-      allMicroClosedChrono,
-      startingBal
-    );
+    if (!focusedPeriod && latestActiveDay) {
+      focusedPeriod = summarizeMicroPeriod(
+        `Hari Trading Aktif Terakhir (${formatReadableIndonesianDate(latestActiveDay.date)})`,
+        latestActiveDay.date,
+        latestActiveDay.date,
+        'default_latest_active_day',
+        allMicroClosedChrono,
+        startingBal
+      );
+    }
   }
 
   const beforeTodayEquity = Number((startingBal + profitBeforeToday).toFixed(2));
@@ -1844,6 +1894,90 @@ export function buildAgentDeskContext(
   const smcSignal = readLatestSmcSignalCompact();
   const syncAudit = inspectMacroSyncConsistency();
 
+  const formatCalendarCompact = (ev: any) => {
+    const dObj = ev?.date ? new Date(ev.date) : null;
+    const validDt = dObj && !Number.isNaN(dObj.getTime());
+    const localDate = validDt ? formatLocalYmd(dObj) : toLocalDateKeyFromIso(ev?.date);
+    const localTime = validDt
+      ? `${String(dObj.getHours()).padStart(2, '0')}:${String(dObj.getMinutes()).padStart(2, '0')}`
+      : '';
+    const isKeyMover = Boolean(
+      ev?.impact === 'High' ||
+        isPrimaryHighImpactEvent({
+          title: ev?.title,
+          impact: ev?.impact,
+          country: ev?.country || 'USD',
+          eventCategory: ev?.eventCategory,
+        })
+    );
+    const isSpeech = isFedSpeechEvent(ev?.title || '');
+    return {
+      title: String(ev?.title || ''),
+      country: String(ev?.country || 'USD'),
+      dateIso: String(ev?.date || ''),
+      localDate,
+      localTime,
+      impact: String(ev?.impact || 'Medium'),
+      isKeyMarketMover: isKeyMover,
+      isFedSpeech: isSpeech,
+      eventCategory: ev?.eventCategory || (isKeyMover ? 'PRIMARY_HIGH_IMPACT' : 'SUPPORTING_REFERENCE'),
+      actual: String(ev?.actual || '').trim(),
+      forecast: String(ev?.forecast || '').trim(),
+      previous: String(ev?.previous || '').trim(),
+      eventBiasForGold: ev?.eventBiasForGold || 'MIXED',
+    };
+  };
+
+  const allCalendarFormatted = Array.isArray(macro?.calendarEvents)
+    ? macro.calendarEvents
+        .filter((ev) => String(ev?.country || 'USD').toUpperCase().trim() === 'USD')
+        .map(formatCalendarCompact)
+        .sort((a, b) => {
+          const ta = new Date(a.dateIso).getTime() || 0;
+          const tb = new Date(b.dateIso).getTime() || 0;
+          return ta - tb;
+        })
+    : [];
+
+  const todayEvents = allCalendarFormatted
+    .filter(
+      (ev) =>
+        ev.localDate === todayDateKey &&
+        (ev.isKeyMarketMover ||
+          ev.impact === 'High' ||
+          ev.impact === 'Medium' ||
+          ev.isFedSpeech ||
+          (ev.impact === 'Low' && isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })))
+    )
+    .slice(0, 14);
+
+  const upcomingImportantEvents = allCalendarFormatted
+    .filter(
+      (ev) =>
+        ev.localDate > todayDateKey &&
+        (ev.isKeyMarketMover ||
+          ev.impact === 'High' ||
+          ev.impact === 'Medium' ||
+          ev.isFedSpeech ||
+          (ev.impact === 'Low' && isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })))
+    )
+    .slice(0, 12);
+
+  const recentReleasedEvents = allCalendarFormatted
+    .filter(
+      (ev) =>
+        ev.localDate <= todayDateKey &&
+        !ev.isFedSpeech &&
+        ev.actual.length > 0 &&
+        !/^[-—?]+$/.test(ev.actual) &&
+        (ev.isKeyMarketMover ||
+          ev.impact === 'High' ||
+          ev.impact === 'Medium' ||
+          (ev.impact === 'Low' && isRelevantUsdMacroEvent({ title: ev.title, impact: ev.impact, country: 'USD' })))
+    )
+    .slice(-8)
+    .reverse();
+
   const macroCompact = macro
     ? {
         analyzedAt: macro.analyzedAt,
@@ -1853,10 +1987,15 @@ export function buildAgentDeskContext(
         buyProbability: macro.scenarioMatrix?.buyProbability ?? null,
         sellProbability: macro.scenarioMatrix?.sellProbability ?? null,
         mixedProbability: macro.scenarioMatrix?.mixedProbability ?? null,
+        todayDateKey,
+        todayEvents,
+        upcomingImportantEvents,
+        recentReleasedEvents,
         primaryEvent: macro.scenarioMatrix?.primaryEvent
           ? {
               title: macro.scenarioMatrix.primaryEvent.title,
               date: macro.scenarioMatrix.primaryEvent.date,
+              localDate: toLocalDateKeyFromIso(macro.scenarioMatrix.primaryEvent.date),
               impact: macro.scenarioMatrix.primaryEvent.impact,
               forecast: macro.scenarioMatrix.primaryEvent.forecast,
               previous: macro.scenarioMatrix.primaryEvent.previous,
@@ -2092,15 +2231,28 @@ export function buildAgentDeskContext(
   // Lightweight peripheral market alert badge so Alfred knows whether there is impactful news today
   // WITHOUT drowning pure journal conversations in full news payloads!
   const primaryImpact = String(macroCompact?.primaryEvent?.impact || macroCompact?.impactLevel || '').toUpperCase();
+  const todayKeyEvents = (macroCompact?.todayEvents || []).filter(
+    (ev) => ev.impact === 'High' || ev.isKeyMarketMover || ev.isFedSpeech
+  );
   const hasHighImpactNews = Boolean(
     macroCompact &&
-      (primaryImpact === 'HIGH' ||
+      (todayKeyEvents.length > 0 ||
+        primaryImpact === 'HIGH' ||
         primaryImpact === 'EXTREME' ||
         macroCompact.dualHorizon?.movementType === 'TWO_WAY_SWEEP_FIRST' ||
         macroCompact.dualHorizon?.hasSpeechEvent)
   );
   const marketAlertBadge = {
     hasHighImpactNews,
+    todayEventsCount: macroCompact?.todayEvents?.length ?? 0,
+    todayKeyEvents: todayKeyEvents.slice(0, 5).map((ev) => ({
+      title: ev.title,
+      time: ev.localTime,
+      impact: ev.impact,
+      actual: ev.actual,
+      forecast: ev.forecast,
+      previous: ev.previous,
+    })),
     primaryEventTitle: macroCompact?.primaryEvent?.title || null,
     primaryEventDate: macroCompact?.primaryEvent?.date || null,
     primaryEventImpact: macroCompact?.primaryEvent?.impact || macroCompact?.impactLevel || null,
@@ -2116,6 +2268,7 @@ export function buildAgentDeskContext(
     runtime: {
       capturedAtUtc: nowDate.toISOString(),
       localClock,
+      queryTopicScope,
       isOfflineMode,
       isNavigatorOnline,
       currency: settings.currency,
@@ -2262,7 +2415,7 @@ function classifyClientSyncNeed(message: string): {
 } {
   const q = message.trim().toLowerCase();
   const tradingKeywords =
-    /\b(xau|xauusd|gold|emas|dxy|yield|us10y|us02y|usoil|oil|forex|pair|market|pasar|chart|candle|harga|price|spot|news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|powell|polymarket|cycle|confluence|smc|heatmap|spike|sweep|whipsaw|buy|sell|long|short|entry|exit|sl|tp|stoploss|takeprofit|jurnal|journal|trade|trading|posisi|open|planned|lot|risiko|risk|drawdown|dd|win\s?rate|profit|loss|rugi|equity|saldo|balance|akun|playbook|guardrail|psikologi|emosi|fomo|sesi|session|london|new york|asia|evaluasi|audit|rekap|grow|growth|pertumbuhan|selisih|persen|persentase|modal|compound|compounding|monte\s?carlo|simulasi|simulation|expectancy|profit\s?factor|r[\s-]?multiple|kalkulator|calculator|radar|ocr|scan|vela|backtest|replay|strategi|strategy|streak|komisi|commission|swap|pip|pips|kurang\s+paham|belum\s+paham|gak\s+paham|ga\s+paham|bingung|jelasin|jelaskan|maksud|maksudnya|simpel|sederhana|contoh)\b/i;
+    /\b(xau|xauusd|gold|emas|dxy|yield|us10y|us02y|usoil|oil|forex|pair|market|pasar|chart|candle|harga|price|spot|news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|powell|polymarket|kalender|jadwal|pengumuman|rilis|cycle|confluence|smc|heatmap|spike|sweep|whipsaw|buy|sell|long|short|entry|exit|sl|tp|stoploss|takeprofit|jurnal|journal|trade|trading|posisi|open|planned|lot|risiko|risk|drawdown|dd|win\s?rate|profit|loss|rugi|equity|saldo|balance|akun|playbook|guardrail|psikologi|emosi|fomo|sesi|session|london|new york|asia|evaluasi|audit|rekap|grow|growth|pertumbuhan|selisih|persen|persentase|modal|compound|compounding|monte\s?carlo|simulasi|simulation|expectancy|profit\s?factor|r[\s-]?multiple|kalkulator|calculator|radar|ocr|scan|vela|backtest|replay|strategi|strategy|streak|komisi|commission|swap|pip|pips|kurang\s+paham|belum\s+paham|gak\s+paham|ga\s+paham|bingung|jelasin|jelaskan|maksud|maksudnya|simpel|sederhana|contoh)\b/i;
   const hasTradingTopic = tradingKeywords.test(q);
 
   const hasPriceCue =
@@ -2271,7 +2424,7 @@ function classifyClientSyncNeed(message: string): {
     );
   const hasAssetCue = /\b(xau|xauusd|gold|emas|dxy|us10y|us02y|usoil|oil|btc|eurusd)\b/i.test(q);
   const asksDeepAnalysis =
-    /\b(kenapa|mengapa|analisis|analisa|fundamental|berita|news|jurnal|journal|spike|sweep|prediksi|arah|kemana|ke mana|buy|sell|entry|posisi|risiko|risk|drawdown|win\s?rate|fomc|cpi|nfp|evaluasi|audit|bagusnya|ambil|grow|growth|selisih|compound|monte\s?carlo|simulasi)\b/i.test(
+    /\b(kenapa|mengapa|analisis|analisa|fundamental|berita|news|jurnal|journal|spike|sweep|prediksi|arah|kemana|ke mana|buy|sell|entry|posisi|risiko|risk|drawdown|win\s?rate|fomc|cpi|nfp|jolts|ism|adp|evaluasi|audit|bagusnya|ambil|grow|growth|selisih|compound|monte\s?carlo|simulasi)\b/i.test(
       q
     );
 
@@ -2294,13 +2447,17 @@ function classifyClientSyncNeed(message: string): {
     !hasTradingTopic &&
     (renamePattern.test(q) ||
       smallTalkPatterns.test(q) ||
-      q.length <= 45 ||
-      (q.length <= 65 &&
-        /\b(siapa kamu|siapa lu|lu siapa|kamu siapa|perkenalkan|kenalan|lagi apa|lg apa|bisa apa|tugasmu)\b/i.test(
-          q
-        )))
+      /\b(siapa kamu|siapa lu|lu siapa|kamu siapa|perkenalkan|kenalan|lagi apa|lg apa|bisa apa|tugasmu)\b/i.test(
+        q
+      ))
   ) {
     return { intentKind: 'SMALL_TALK', needsPrice: false, needsMarket: false };
+  }
+
+  // Non-trading questions/banter (e.g. "kenal teddy ga wok", general questions without trading/app keywords)
+  // should NOT trigger market feeds or fall into MARKET_OR_JOURNAL!
+  if (!hasTradingTopic) {
+    return { intentKind: 'OUT_OF_SCOPE', needsPrice: false, needsMarket: false };
   }
 
   // Only run background market/news sync when the question genuinely asks about market outlook/news/live XAU —
@@ -2310,10 +2467,12 @@ function classifyClientSyncNeed(message: string): {
       q
     );
   const explicitMarketOutlookCue =
-    /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|dxy|yield|us10y|us02y|oil|usoil|polymarket|cycle|siklus|confluence|astronacci|lunar|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini)|market\s+hari\s+ini|harga\s+(?:emas|gold|xau)|spot|bullish|bearish)\b/i.test(
+    /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|kalender|jadwal|rilis|dxy|yield|us10y|us02y|oil|usoil|polymarket|cycle|siklus|confluence|astronacci|lunar|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini)|market\s+hari\s+ini|harga\s+(?:emas|gold|xau)|spot|bullish|bearish)\b/i.test(
       q
     );
-  const asksMacroOrMarket = explicitMarketOutlookCue && (!explicitJournalCue || /\b(news|berita|fundamental|fomc|cpi|nfp|cycle|siklus|confluence|arah|kemana|ke\s+mana)\b/i.test(q));
+  const asksMacroOrMarket =
+    explicitMarketOutlookCue &&
+    (!explicitJournalCue || /\b(news|berita|fundamental|fomc|cpi|nfp|jolts|ism|adp|claims|kalender|jadwal|cycle|siklus|confluence|arah|kemana|ke\s+mana)\b/i.test(q));
 
   return {
     intentKind: 'MARKET_OR_JOURNAL',
@@ -2339,10 +2498,43 @@ function formatPriceSourceLabel(source: string | undefined): string {
   return 'data terakhir perangkat';
 }
 
+function buildFirstPersonUnavailableReply(params: {
+  language: 'id' | 'en';
+  persona: AgentChatPersona;
+  agentName: string;
+  startedAt: number;
+}): Omit<AgentDeskMessage, 'id' | 'role' | 'createdAt'> {
+  const isEn = params.language === 'en';
+  const content = isEn
+    ? params.persona === 'concise'
+      ? `Sorry, I'm unable to provide the answer you're looking for right now. Please ask again in a moment.`
+      : `Sorry, I can't give you the answer you're looking for right now. Please try asking again in a little while.`
+    : params.persona === 'concise'
+    ? `Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau. Coba tanyakan lagi sebentar lagi.`
+    : params.persona === 'mentor'
+    ? `Maaf, untuk saat ini saya belum bisa memberikan jawaban yang Anda mau. Silakan coba tanyakan lagi beberapa saat lagi ya.`
+    : `Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau. Coba kirim ulang atau tanya lagi sebentar lagi ya.`;
+
+  return {
+    content,
+    mode: 'OFFLINE_LOCAL',
+    routeType: 'FULL_OFFICE',
+    actionCard: {
+      directionClarity: 'INFO_ONLY',
+      directionLabel: params.agentName,
+      spikeWarning: '-',
+      riskReminder: '-',
+    },
+    workflowTrace: [],
+    revisionTriggered: false,
+    activeProviders: [],
+    totalLatencyMs: Math.max(1, Date.now() - params.startedAt),
+  };
+}
+
 /**
- * Natural Human-Tone Local Fallback Engine when Offline Mode is enabled or cloud AI is slow/unreachable.
- * Respects persona (casual / concise / mentor), Small Talk, Out-of-Scope, Live Price lookup,
- * and plain-language Market/Journal summaries — zero raw IT errors or jargon walls.
+ * Natural Human-Tone Local Fallback Engine when Offline Mode is explicitly enabled or no internet,
+ * and first-person ownership response when cloud orchestration cannot complete a request.
  */
 export function buildOfflineAgentDeskReply(params: {
   message: string;
@@ -2359,6 +2551,17 @@ export function buildOfflineAgentDeskReply(params: {
   const detectedRename = extractClientNicknameRename(params.message);
   const effectiveName = detectedRename || params.agentName || 'Head Desk';
   const syncNeed = classifyClientSyncNeed(params.message);
+
+  // If online cloud orchestration could not produce an answer, take first-person ownership cleanly
+  // without ever saying "AI sedang sibuk", shifting blame to servers/keys, or dumping unrelated data.
+  if (params.isCloudFallback && !detectedRename && syncNeed.intentKind !== 'LIVE_PRICE_CHECK') {
+    return buildFirstPersonUnavailableReply({
+      language: params.language,
+      persona,
+      agentName: effectiveName,
+      startedAt,
+    });
+  }
 
   // Path 1: Small talk offline (ZERO market dump!)
   if (syncNeed.intentKind === 'SMALL_TALK') {
@@ -2377,10 +2580,10 @@ export function buildOfflineAgentDeskReply(params: {
         ? `Oke, panggil saja ${detectedRename}. Ada yang mau dicek dari market atau jurnal?`
         : `Sip, mulai sekarang panggil aku ${detectedRename} aja ya! Kalau nanti mau cek harga emas, berita makro, atau catatan jurnal, tinggal ngobrol aja.`
       : isEn
-      ? `Hey! ${effectiveName} here. What would you like to check on XAU/USD or your TradeVault journal today?`
+      ? `Hey! ${effectiveName} here. What would you like to check on XAU/USD or your journal today?`
       : persona === 'concise'
-      ? `Halo, ${effectiveName} di sini. Mau cek harga XAU/USD, berita, atau jurnal?`
-      : `Halo! ${effectiveName} di sini. Santai aja, kalau lagi mau cek pergerakan XAU/USD, berita makro, atau evaluasi jurnalmu tinggal bilang ya.`;
+      ? `Halo, ${effectiveName} di sini. Mau cek XAU/USD, berita, atau jurnal?`
+      : `Halo! ${effectiveName} di sini. Santai aja, ada yang mau dicek hari ini?`;
 
     return {
       content,
@@ -2389,22 +2592,22 @@ export function buildOfflineAgentDeskReply(params: {
       detectedAgentName: detectedRename,
       workflowTrace: [],
       revisionTriggered: false,
-      activeProviders: ['Offline Local'],
+      activeProviders: [],
       totalLatencyMs: Math.max(1, Date.now() - startedAt),
     };
   }
 
-  // Path 2: Out-of-scope guardrail offline
+  // Path 2: Unknown / Casual general topic offline — admit honestly without dumping market or journal data!
   if (syncNeed.intentKind === 'OUT_OF_SCOPE') {
     return {
       content: isEn
-        ? `Haha that's outside my lane as ${effectiveName} — I'm strictly here for XAU/USD, macro news, fundamentals, and your TradeVault journal.`
-        : `Waduh, kalau soal itu di luar keahlianku sebagai ${effectiveName} nih. Fokusku khusus nemenin kamu pantau XAU/USD, berita makro, fundamental emas, sama jurnal trading di TradeVault.`,
+        ? `Honestly, I don't know about that — it's not in my notes or memory.`
+        : `Jujur aku nggak tahu soal itu, belum ada di catatan atau ingatanku nih.`,
       mode: 'OFFLINE_LOCAL',
       routeType: 'OUT_OF_SCOPE',
       workflowTrace: [],
       revisionTriggered: false,
-      activeProviders: ['Offline Local'],
+      activeProviders: [],
       totalLatencyMs: Math.max(1, Date.now() - startedAt),
     };
   }
@@ -2453,7 +2656,7 @@ export function buildOfflineAgentDeskReply(params: {
       routeType: 'LIVE_PRICE_CHECK',
       workflowTrace: [],
       revisionTriggered: false,
-      activeProviders: ['Offline Local'],
+      activeProviders: [],
       totalLatencyMs: Math.max(1, Date.now() - startedAt),
     };
   }
@@ -2472,14 +2675,15 @@ export function buildOfflineAgentDeskReply(params: {
     /\b(grow|growth|pertumbuhan|selisih|beda|perbandingan)\b/i.test(q) &&
     !/\b(news|berita|fomc|cpi|nfp|dxy|harga|price|spot)\b/i.test(q);
   const explicitMarketNewsCue =
-    /\b(news|berita|makro|macro|fundamental|spike|sweep|arah|fomc|cpi|nfp|dxy|bearish|bullish|market|pasar|kemana|ke mana|cycle|siklus|confluence|astronacci|seasonality|smc)\b/i.test(
+    /\b(news|berita|makro|macro|fundamental|spike|sweep|arah|fomc|cpi|nfp|jolts|ism|adp|claims|jobless|kalender|jadwal|dxy|bearish|bullish|market|pasar|kemana|ke mana|cycle|siklus|confluence|astronacci|seasonality|smc)\b/i.test(
       q
     );
   const asksJournal =
     asksGrowthDelta ||
-    /\b(jurnal|journal|trade|win|profit|loss|rugi|drawdown|lot|risiko|risk|posisi|open|planned|evaluasi|kesalahan|sesi|equity|saldo|grow|growth|selisih|persen|strategi|kemarin|kemaren|tgl|tanggal|hit\s*tp|hit\s*sl|manual|rasio|rr|disiplin)\b/i.test(
+    /\b(jurnal|journal|trade|win|profit|loss|rugi|drawdown|lot|risiko|risk|posisi|open|planned|evaluasi|kesalahan|sesi|equity|saldo|grow|growth|selisih|persen|strategi|hit\s*tp|hit\s*sl|manual|rasio|rr|disiplin)\b/i.test(
       q
-    );
+    ) ||
+    (!explicitMarketNewsCue && /\b(kemarin|kemaren|tgl|tanggal)\b/i.test(q));
   const asksMacro =
     explicitMarketNewsCue ||
     (/\b(gold|emas|xau|xauusd|buy|sell|ambil)\b/i.test(q) && !asksJournal);
@@ -2501,7 +2705,7 @@ export function buildOfflineAgentDeskReply(params: {
       routeType: 'FULL_OFFICE',
       workflowTrace: [],
       revisionTriggered: false,
-      activeProviders: ['Offline Local'],
+      activeProviders: [],
       totalLatencyMs: Math.max(1, Date.now() - startedAt),
     };
   }
@@ -2516,22 +2720,12 @@ export function buildOfflineAgentDeskReply(params: {
       routeType: 'FULL_OFFICE',
       workflowTrace: [],
       revisionTriggered: false,
-      activeProviders: ['Offline Local'],
+      activeProviders: [],
       totalLatencyMs: Math.max(1, Date.now() - startedAt),
     };
   }
 
   const paragraphs: string[] = [];
-
-  if (params.isCloudFallback) {
-    paragraphs.push(
-      isEn
-        ? `The cloud desk is a bit busy right now, so I'm reading straight from your latest synced data on this device.`
-        : persona === 'concise'
-        ? `Koneksi AI cloud lagi padat, jadi aku rangkum cepat dari data terbaru di perangkat ya.`
-        : `Koneksi ke server AI lagi agak padat nih, jadi aku bantu bacakan langsung dari data terbaru yang ada di perangkatmu ya.`
-    );
-  }
 
   let directionClarity: AgentDeskActionCardClient['directionClarity'] = 'INFO_ONLY';
   let directionLabel = effectiveName;
@@ -2544,7 +2738,7 @@ export function buildOfflineAgentDeskReply(params: {
     ? `Equity ${sym}${jSum.currentEquity ?? 0} · Standard risk ${params.settings.defaultRiskPercent}%/trade.`
     : `Ekuitas ${sym}${jSum.currentEquity ?? 0} · Risiko standar ${params.settings.defaultRiskPercent}%/trade.`;
 
-  if (asksMacro || !asksJournal) {
+  if (asksMacro) {
     const spotNote = liveQuote
       ? isEn
         ? `XAU/USD is currently around **$${liveQuote.price}**. `
@@ -2552,6 +2746,20 @@ export function buildOfflineAgentDeskReply(params: {
       : '';
 
     if (macro) {
+      const todayEvList: any[] = Array.isArray(macro.todayEvents) ? macro.todayEvents : [];
+      if (todayEvList.length > 0) {
+        const lines = todayEvList.slice(0, 5).map((ev) => {
+          const valPart = ev.actual
+            ? `Actual **${ev.actual}** (F: ${ev.forecast || '-'}, P: ${ev.previous || '-'})`
+            : `F: ${ev.forecast || '-'} · P: ${ev.previous || '-'}`;
+          return `- **${ev.localTime ? `${ev.localTime} ` : ''}${ev.title}** [${ev.impact}] — ${valPart}`;
+        });
+        paragraphs.push(
+          isEn
+            ? `Today's USD macro schedule (${macro.todayDateKey}):\n${lines.join('\n')}`
+            : `Jadwal rilis USD hari ini (${macro.todayDateKey}):\n${lines.join('\n')}`
+        );
+      }
       const bias = macro.dominantBias;
       const dh = macro.dualHorizon;
       directionClarity = bias === 'BUY' ? 'BUY' : bias === 'SELL' ? 'SELL' : 'WAIT_MIXED';
@@ -2629,7 +2837,7 @@ export function buildOfflineAgentDeskReply(params: {
     }
   }
 
-  if (asksJournal || !asksMacro) {
+  if (asksJournal) {
     const gc = journal.growthComparison || null;
     const fp = journal.focusedPeriod || null;
     if (asksGrowthDelta && gc) {
@@ -2680,6 +2888,15 @@ export function buildOfflineAgentDeskReply(params: {
           : `Untuk jurnalmu, dari **${jSum.closedTradesCount ?? 0}** trade selesai, Win Rate ada di **${jSum.winRatePct ?? 0}%** dengan Profit Factor **${jSum.profitFactor ?? 0}** dan Net PnL **${sym}${jSum.totalNetProfit ?? 0}** (Total Growth ${jSum.totalGainPercent ?? 0}%, Max DD ${jSum.maxDrawdownPercent ?? 0}%).${openNote}${mistakeNote}${riskNote}`
       );
     }
+  }
+
+  if (paragraphs.length === 0) {
+    return buildFirstPersonUnavailableReply({
+      language: params.language,
+      persona,
+      agentName: effectiveName,
+      startedAt,
+    });
   }
 
   return {

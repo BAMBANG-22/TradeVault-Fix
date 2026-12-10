@@ -307,17 +307,26 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return tr('Semua Waktu', 'All Time');
   };
 
+  const investedCapitalSettings = useMemo(() => {
+    const investedBase = (settings.startingBalance || 0) + (settings.totalDeposits || 0);
+    return {
+      ...settings,
+      startingBalance:
+        investedBase > 0 ? Number(investedBase.toFixed(2)) : settings.startingBalance,
+    };
+  }, [settings]);
+
   // Filter trades based on active date range and compute true period starting balance
   const { filteredTrades, periodStartingBalance } = useMemo(() => {
-    return computePeriodTradesAndStartingBalance(trades, settings, startDate, endDate);
-  }, [trades, settings, startDate, endDate]);
+    return computePeriodTradesAndStartingBalance(trades, investedCapitalSettings, startDate, endDate);
+  }, [trades, investedCapitalSettings, startDate, endDate]);
 
   const periodSettings = useMemo(
     () => ({
-      ...settings,
+      ...investedCapitalSettings,
       startingBalance: periodStartingBalance,
     }),
-    [settings, periodStartingBalance]
+    [investedCapitalSettings, periodStartingBalance]
   );
 
   // Compute performance metrics strictly based on filtered trades

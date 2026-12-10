@@ -423,6 +423,7 @@ export async function nativeHttpGetText(
 
   const authHeaders = buildBackendAuthHeaders(targetUrl);
   const isTradingViewTarget = /tradingview\.com/i.test(targetUrl);
+  const isOfficialGovTarget = /(?:^|\.|\/)(?:bls\.gov|federalreserve\.gov)/i.test(targetUrl);
   const domainHeaders: Record<string, string> = isTradingViewTarget
     ? {
         Origin: 'https://www.tradingview.com',
@@ -438,8 +439,9 @@ export async function nativeHttpGetText(
       responseType: 'text',
       headers: {
         Accept: acceptHeader,
-        'User-Agent':
-          'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+        'User-Agent': isOfficialGovTarget
+          ? 'TradeVault-Research/1.0 (macro@tradevault.app)'
+          : 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
         'Cache-Control': 'no-cache, no-store, must-revalidate',
         ...domainHeaders,
         ...authHeaders,

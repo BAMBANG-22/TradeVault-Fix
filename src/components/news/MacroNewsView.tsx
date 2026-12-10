@@ -40,6 +40,7 @@ import {
   computeDualHorizonAnalysis,
   groupCalendarEventsBySlot,
   isPrimaryHighImpactEvent,
+  isRelevantUsdMacroEvent,
   isFedSpeechEvent,
   getSupportingContextEvents,
   triggerHighImpactMacroNotification,
@@ -49,6 +50,7 @@ import {
   computePreNewsLockState,
   evaluateSingleEventForGold,
   evaluateBreakingHeadlineContext,
+  isForeignCentralBankPolicyHeadline,
   computeMacroThreeSystemState,
   isPlaceholderMacroValue,
   loadPostNewsArchive,
@@ -66,6 +68,9 @@ import {
   hydrateEventsWithOfflineArchive,
   getPreReleaseFreezeEventKey,
   loadFrozenPreReleaseRecord,
+  loadAllFrozenPreReleaseRecords,
+  loadPreNewsLockArchive,
+  computeTradeNewsPerformanceScorecard,
   saveFrozenPreReleaseRecord,
   loadFrozenPreReleaseFromSupabase,
   type FrozenPreReleaseRecord,
@@ -104,12 +109,14 @@ import {
   TargetReleaseSheet,
   PlaybookSheet,
 } from './MacroDetailPanels';
+import { MacroDeepDivePanel } from './MacroDeepDivePanel';
+import { MacroPerformancePanel } from './MacroPerformancePanel';
+import { PreNewsCalendarSection, PostNewsArchiveSection } from './MacroCalendarSection';
 
 const AUTO_REFRESH_TTL_MINUTES = 45;
 const INTERMARKET_LIVE_POLL_MS = 45_000;
 const ADAPTIVE_RSS_CHECK_MS = 60_000;
 const HIGH_CATALYST_AI_COOLDOWN_MS = 20 * 60 * 1000;
-const QUICK_SEARCH_FILTERS = ['ALL', 'PPI', 'CPI', 'NFP', 'PCE', 'FOMC', 'GDP', 'ISM', 'RETAIL'] as const;
 const NEWS_SPEECH_ITEMS_PER_PAGE = 5;
 const SPEECH_SCHEDULE_ITEMS_PER_PAGE = 5;
 
@@ -135,6 +142,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
   const speechScheduleSectionRef = useRef<HTMLElement | null>(null);
   const [postNewsSearch, setPostNewsSearch] = useState<string>('');
   const [postNewsHighImpactOnly, setPostNewsHighImpactOnly] = useState<boolean>(false);
+  const [perfHighImpactOnly, setPerfHighImpactOnly] = useState<boolean>(false);
   const [archiveRevision, setArchiveRevision] = useState<number>(0);
   const [isSyncingArchive, setIsSyncingArchive] = useState<boolean>(false);
   const [archiveSyncFeedback, setArchiveSyncFeedback] = useState<string | null>(null);
@@ -153,10 +161,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
   const [showPlaybookGuide, setShowPlaybookGuide] = useState<boolean>(false);
   const [showFullCalendar, setShowFullCalendar] = useState<boolean>(false);
   const [showTargetSelector, setShowTargetSelector] = useState<boolean>(false);
-  const [showPreNewsFlow, setShowPreNewsFlow] = useState<boolean>(false);
-  const [showBiasHistory, setShowBiasHistory] = useState<boolean>(false);
-  const [showManipulationMap, setShowManipulationMap] = useState<boolean>(false);
-  const [strategyTab, setStrategyTab] = useState<'EXECUTION' | 'THESIS'>('EXECUTION');
+  const [showAntiSweepDetails, setShowAntiSweepDetails] = useState<boolean>(false);
   const [biasHistory, setBiasHistory] = useState<BiasHistoryPoint[]>([]);
   const [calendarViewMode, setCalendarViewMode] = useState<'LIST' | 'TIMELINE'>('LIST');
   const [expandedCalendarEventIds, setExpandedCalendarEventIds] = useState<Record<string, boolean>>({});
@@ -306,6 +311,19 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             us10y: nextUs10y,
             vix: nextVix,
             goldPositioning: nextGoldPos,
+            eurUsd: liveBundle.eurUsd?.isAvailable ? liveBundle.eurUsd : prev.intermarketPulse.eurUsd,
+            rbobGasoline: liveBundle.rbobGasoline?.isAvailable
+              ? liveBundle.rbobGasoline
+              : prev.intermarketPulse.rbobGasoline,
+            creditSpread: liveBundle.creditSpread?.isAvailable
+              ? liveBundle.creditSpread
+              : prev.intermarketPulse.creditSpread,
+            realYieldProxy: liveBundle.realYieldProxy?.isAvailable
+              ? liveBundle.realYieldProxy
+              : prev.intermarketPulse.realYieldProxy,
+            fredMacro: liveBundle.fredMacro?.isAvailable
+              ? liveBundle.fredMacro
+              : prev.intermarketPulse.fredMacro,
           },
         };
       });
@@ -399,8 +417,23 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               goldPositioning: analyzedSnap.intermarketPulse?.goldPositioning?.isAvailable
                 ? analyzedSnap.intermarketPulse.goldPositioning
                 : priorSnap.intermarketPulse?.goldPositioning,
+              rbobGasoline: analyzedSnap.intermarketPulse?.rbobGasoline?.isAvailable
+                ? analyzedSnap.intermarketPulse.rbobGasoline
+                : priorSnap.intermarketPulse?.rbobGasoline,
+              creditSpread: analyzedSnap.intermarketPulse?.creditSpread?.isAvailable
+                ? analyzedSnap.intermarketPulse.creditSpread
+                : priorSnap.intermarketPulse?.creditSpread,
+              realYieldProxy: analyzedSnap.intermarketPulse?.realYieldProxy?.isAvailable
+                ? analyzedSnap.intermarketPulse.realYieldProxy
+                : priorSnap.intermarketPulse?.realYieldProxy,
+              fredMacro: analyzedSnap.intermarketPulse?.fredMacro?.isAvailable
+                ? analyzedSnap.intermarketPulse.fredMacro
+                : priorSnap.intermarketPulse?.fredMacro,
             };
             const mergedNews = needNewsPreserve ? priorSnap.breakingNews : analyzedSnap.breakingNews;
+            const mergedOfficialDigest = analyzedSnap.officialMacroDigest?.isAvailable
+              ? analyzedSnap.officialMacroDigest
+              : priorSnap.officialMacroDigest;
 
             const recomputed = analyzeMacroEvent({
               calendarEvents: mergedCalendar,
@@ -411,10 +444,12 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               sourceMode: analyzedSnap.sourceMode,
               modelUsed: analyzedSnap.modelUsed,
               priorCalendarEvents: priorSnap.calendarEvents,
+              officialMacroDigest: mergedOfficialDigest,
             });
 
             finalSnap = {
               ...recomputed,
+              officialMacroDigest: mergedOfficialDigest,
               isCalendarLiveFeed: needCalendarPreserve
                 ? priorSnap.isCalendarLiveFeed
                 : analyzedSnap.isCalendarLiveFeed,
@@ -774,10 +809,15 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
       }
     }
 
-    // Also auto-sync any recently released Medium-Impact (or non-primary High-Impact) USD event inside 1..15m after release if actual is still blank
+    // Also auto-sync any recently released High, Medium, or quantitative Low-Impact USD event inside 1..15m after release if actual is still blank
     if (!isRefreshingRef.current && Array.isArray(snapshot.calendarEvents)) {
       const recentMissingEv = snapshot.calendarEvents.find((ev) => {
-        if (!ev || (ev.impact !== 'High' && ev.impact !== 'Medium')) return false;
+        if (!ev || isFedSpeechEvent(ev.title)) return false;
+        const isEligibleTier =
+          ev.impact === 'High' ||
+          ev.impact === 'Medium' ||
+          (ev.impact === 'Low' && isRelevantUsdMacroEvent(ev));
+        if (!isEligibleTier) return false;
         if (!isPlaceholderMacroValue(ev.actual)) return false;
         if (ev.forecastNum === null && ev.previousNum === null) return false;
         const evMs = new Date(ev.date).getTime();
@@ -821,8 +861,13 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
 
   const nearestUpcomingGroup = useMemo<MacroEventGroup | null>(() => {
     const upcoming = allEventGroups.filter((g) => g.isUpcoming);
-    return upcoming[0] || allEventGroups[0] || null;
-  }, [allEventGroups]);
+    const active2h = allEventGroups
+      .filter((g) => !g.isUpcoming && g.isRecentlyReleased)
+      .sort((a, b) => new Date(b.releaseDateIso).getTime() - new Date(a.releaseDateIso).getTime());
+    const nextUpcomingMs = upcoming[0] ? new Date(upcoming[0].releaseDateIso).getTime() : Infinity;
+    const isNextUpcomingImminent = Number.isFinite(nextUpcomingMs) && nextUpcomingMs - nowMs <= 30 * 60 * 1000;
+    return (!isNextUpcomingImminent ? active2h[0] : undefined) || upcoming[0] || allEventGroups[0] || null;
+  }, [allEventGroups, nowMs]);
 
   const explorerEventGroups = useMemo<MacroEventGroup[]>(() => {
     if (allEventGroups.length === 0) return [];
@@ -900,11 +945,29 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
     const customSnap = analyzeMacroEvent({
       calendarEvents: snapshot.calendarEvents,
       intermarketPulse: snapshot.intermarketPulse,
-      breakingNews: snapshot.breakingNews,
+      breakingNews: snapshot.breakingNews.map((item) => {
+        const ctx = evaluateBreakingHeadlineContext(
+          item.title,
+          item.descriptionSummary,
+          item.matchedKeywords || []
+        );
+        if (ctx.sentimentForGold !== 'NEUTRAL' || isForeignCentralBankPolicyHeadline(item.title)) {
+          return {
+            ...item,
+            impact: ctx.impact,
+            sentimentForGold: ctx.sentimentForGold,
+            channelType: ctx.channelType,
+            aiEvaluationId: ctx.aiEvaluationId,
+            aiEvaluationEn: ctx.aiEvaluationEn,
+          };
+        }
+        return item;
+      }),
       cmeFedWatch: snapshot.cmeFedWatch || snapshot.scenarioMatrix?.cmeFedWatch,
       selectedEventId: effectiveSelectedId,
       sourceMode: snapshot.sourceMode,
       modelUsed: snapshot.modelUsed,
+      officialMacroDigest: snapshot.officialMacroDigest,
     });
     return customSnap.scenarioMatrix;
   }, [snapshot, selectedEventId, nearestUpcomingGroup]);
@@ -935,10 +998,10 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
     return rawList.map((item) => {
       const ctx = evaluateBreakingHeadlineContext(
         item.title,
-        undefined,
+        item.descriptionSummary,
         item.matchedKeywords || []
       );
-      if (ctx.sentimentForGold !== 'NEUTRAL') {
+      if (ctx.sentimentForGold !== 'NEUTRAL' || isForeignCentralBankPolicyHeadline(item.title)) {
         return {
           ...item,
           impact: ctx.impact,
@@ -961,10 +1024,28 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
 
   const threeSystemState: MacroThreeSystemState | null = useMemo(() => {
     if (!snapshot) return null;
-    const effectiveBreaking = mergeBreakingHeadlinesForPulse(
-      snapshot.breakingNews || [],
+    const rawEffectiveBreaking = mergeBreakingHeadlinesForPulse(
+      contextualBreakingNews,
       monthlyNewsArchive.items || []
     );
+    const effectiveBreaking = rawEffectiveBreaking.map((item) => {
+      if (isForeignCentralBankPolicyHeadline(item.title)) {
+        const ctx = evaluateBreakingHeadlineContext(
+          item.title,
+          item.descriptionSummary,
+          item.matchedKeywords || []
+        );
+        return {
+          ...item,
+          impact: ctx.impact,
+          sentimentForGold: ctx.sentimentForGold,
+          channelType: ctx.channelType,
+          aiEvaluationId: ctx.aiEvaluationId,
+          aiEvaluationEn: ctx.aiEvaluationEn,
+        };
+      }
+      return item;
+    });
     return computeMacroThreeSystemState({
       snapshot:
         effectiveBreaking.length > 0
@@ -973,11 +1054,11 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               breakingNews: effectiveBreaking,
               topBreakingAlert: effectiveBreaking[0] || snapshot.topBreakingAlert,
             }
-          : snapshot,
+          : { ...snapshot, breakingNews: contextualBreakingNews },
       selectedEventId: activeMatrix?.primaryEvent?.id || selectedEventId,
       nowMs,
     });
-  }, [snapshot, monthlyNewsArchive.items, activeMatrix?.primaryEvent?.id, selectedEventId, nowMs]);
+  }, [snapshot, contextualBreakingNews, monthlyNewsArchive.items, activeMatrix?.primaryEvent?.id, selectedEventId, nowMs]);
 
   // Keep local cached macro dominantBias synced for Cycle & Signal at 0 tokens when System 2/3 shifts
   useEffect(() => {
@@ -1152,10 +1233,10 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
     return sourceList.map((item) => {
       const ctx = evaluateBreakingHeadlineContext(
         item.title,
-        undefined,
+        item.descriptionSummary,
         item.matchedKeywords || []
       );
-      if (ctx.sentimentForGold !== 'NEUTRAL') {
+      if (ctx.sentimentForGold !== 'NEUTRAL' || isForeignCentralBankPolicyHeadline(item.title)) {
         return {
           ...item,
           impact: ctx.impact,
@@ -1246,6 +1327,28 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
     record: FrozenPreReleaseRecord | null;
     loading: boolean;
   }>({ eventKey: '', record: null, loading: false });
+
+  const tradeNewsPerformance = useMemo(() => {
+    const liveCal = snapshot?.calendarEvents || [];
+    const allActuals = getAllOfflineActualCalendarEvents(liveCal, nowMs);
+    return computeTradeNewsPerformanceScorecard({
+      releasedEvents: allActuals,
+      preLocks: loadPreNewsLockArchive(),
+      frozenRecords: loadAllFrozenPreReleaseRecords(),
+      highImpactOnly: perfHighImpactOnly,
+      nowMs,
+    });
+  }, [snapshot?.calendarEvents, snapshot?.analyzedAt, nowMs, perfHighImpactOnly, archiveRevision, frozenArchiveTick]);
+
+  const selectablePostNewsEventIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ev of snapshot?.calendarEvents || []) {
+      if (isPrimaryHighImpactEvent(ev)) {
+        set.add(ev.id);
+      }
+    }
+    return set;
+  }, [snapshot?.calendarEvents]);
 
   // Compute live Dual-Horizon + Spike Map cleanly above early returns (hook-safe)
   const livePreReleaseBundle = useMemo(() => {
@@ -1511,7 +1614,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             <button
               type="button"
               onClick={handleToggleOfflineMode}
-              className="h-9 inline-flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-full bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] hover:opacity-90 transition-opacity text-xs font-semibold cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+              className="h-9 inline-flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] hover:opacity-90 transition-opacity text-xs font-semibold cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
             >
               <Wifi className="w-3.5 h-3.5 stroke-[2]" />
               <span>{tr('Aktifkan Online & Muat Data', 'Go Online & Load Data')}</span>
@@ -1522,7 +1625,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               <WifiOff className="w-4 h-4 text-[#D97706] dark:text-[#F59E0B]" />
               <span>{tr('Belum Ada Cache Lokal Trade News', 'No Local Trade News Cache Yet')}</span>
             </div>
-            <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed">
+            <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
               {tr(
                 'Mode Offline aktif untuk Trade News & Cycle agar kuota Gemini News tidak terpakai. Silakan aktifkan Mode Online sebentar untuk menyimpan snapshot berita terbaru ke perangkat, lalu nyalakan kembali Mode Offline kapan saja. Scan Kilat AI tetap aktif online.',
                 'Offline Mode is active for Trade News & Cycle so Gemini News quota is not spent. Go Online briefly to cache the latest news snapshot locally, then re-enable Offline Mode anytime. Instant AI Scan remains online.'
@@ -1937,88 +2040,112 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
       data-testid="macro-news-view"
       className="space-y-6 pb-10 text-[#0F172A] dark:text-[#F2F4F7] font-sans transition-colors duration-150"
     >
-      {/* SECTION 01 — MINIMALIST HEADER, SINGLE STATUS STRIP & UNDERLINE 3-TAB BAR */}
-      <div className="space-y-3">
-        {/* Row 1: Title + Status Dot + Left-Aligned Action Wrap */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="text-xs font-bold uppercase tracking-[0.12em] text-[#0F172A] dark:text-[#F2F4F7] truncate">
-                {tr('TRADE NEWS · XAU/USD', 'TRADE NEWS · XAU/USD')}
+      {/* SECTION 01 — CLEAN 3-ZONE HEADER, QUIET WIRE STRIP & UNDERLINE TABS */}
+      <header className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-base sm:text-lg font-bold tracking-tight text-[#0F172A] dark:text-[#F2F4F7]">
+                {tr('Trade News · XAU/USD', 'Trade News · XAU/USD')}
               </h1>
               <span
-                title={
-                  isOfflineMode
-                    ? tr('Mode Offline Aktif (Cache Lokal)', 'Offline Mode Active (Local Cache)')
-                    : confluenceData.isMarketOpen
-                    ? tr('Live Sync Aktif (Senin–Jumat)', 'Live Sync Active (Mon–Fri)')
-                    : tr('Akhir Pekan · Data Terakhir', 'Weekend · Last Session Data')
-                }
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  isOfflineMode || !confluenceData.isMarketOpen
-                    ? 'bg-[#D97706] dark:bg-[#F59E0B]'
-                    : 'bg-[#059669] dark:bg-[#00A878]'
+                data-testid="macro-market-hours-badge"
+                className={`text-[11px] font-semibold uppercase tracking-wider ${
+                  confluenceData.isMarketOpen
+                    ? 'text-[#059669] dark:text-[#00A878]'
+                    : 'text-[#D97706] dark:text-[#F59E0B]'
                 }`}
-              />
+              >
+                {confluenceData.isMarketOpen ? tr('LIVE', 'LIVE') : tr('AKHIR PEKAN', 'WEEKEND')}
+              </span>
             </div>
-            <p className="text-[11px] text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums truncate mt-0.5">
-              {isOfflineMode
-                ? tr('Offline (Cache) · 0 Kuota Gemini', 'Offline (Cache) · 0 Gemini Quota')
-                : isInAdaptiveFastWindow
-                ? tr('Sync 60d (Jendela Rilis)', 'Sync 60s (Release Window)')
-                : tr('Auto-Sync 5m · Multi-RSS', 'Auto-Sync 5m · Multi-RSS')}
-              {` · ${formatLiveUpdateClockWib(
-                effectiveRssHealth.updatedAt || snapshot.analyzedAt,
-                isEn ? 'en' : 'id'
-              )}`}
-            </p>
+
+            <div
+              data-testid="macro-compact-top-status-card"
+              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]"
+            >
+              <span
+                data-testid="macro-projection-status-badge"
+                className={`font-sans font-semibold ${
+                  isSelectedPrimaryReleased
+                    ? 'text-[#0F172A] dark:text-[#F2F4F7]'
+                    : 'text-[#E11D48] dark:text-[#E05260]'
+                }`}
+              >
+                {isSelectedPrimaryReleased
+                  ? clusterHasAnyActual
+                    ? 'Post-News'
+                    : tr('Menunggu Actual', 'Pending Actual')
+                  : lockInfo.isLockedT5M
+                  ? 'T-5M Lock'
+                  : 'Pre-News'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {isOfflineMode
+                  ? tr('Offline Cache', 'Offline Cache')
+                  : isInAdaptiveFastWindow
+                  ? tr('Sync 60d', 'Sync 60s')
+                  : tr('Sync 5m', 'Sync 5m')}{' '}
+                ({formatLiveUpdateClockWib(effectiveRssHealth.updatedAt || snapshot.analyzedAt, isEn ? 'en' : 'id')})
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                data-testid="macro-rss-feed-health-badge"
+                title={effectiveRssHealth.sources
+                  .map((s) => `${s.name}: ${s.active ? `Aktif (${s.itemCount})` : 'Off'}`)
+                  .join(' · ')}
+              >
+                {effectiveRssHealth.activeCount}/{effectiveRssHealth.totalCount} RSS
+              </span>
+              <span aria-hidden="true">·</span>
+              <span data-testid="macro-market-sentiment-bar">
+                Wire <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">{wireBreadth.bullish}B</strong>/
+                <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">{wireBreadth.bearish}S</strong>/
+                {wireBreadth.neutral}N
+              </span>
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               data-testid="news-offline-mode-toggle"
               onClick={handleToggleOfflineMode}
-              aria-label={isOfflineMode ? tr('Mode Offline Aktif', 'Offline Mode Active') : tr('Mode Online Aktif', 'Online Mode Active')}
               title={
                 isOfflineMode
-                  ? tr(
-                      'Mode Offline aktif untuk News & Cycle (Scan Kilat AI tetap online). Klik untuk kembali Online.',
-                      'Offline Mode active for News & Cycle (Instant AI Scan remains online). Click to go Online.'
-                    )
-                  : tr(
-                      'Aktifkan Mode Offline untuk News & Cycle agar tidak memakai kuota Gemini News.',
-                      'Enable Offline Mode for News & Cycle to save Gemini News quota.'
-                    )
+                  ? tr('Mode Offline aktif. Klik untuk kembali Online.', 'Offline Mode active. Click to go Online.')
+                  : tr('Aktifkan Mode Offline untuk hemat kuota Gemini News.', 'Enable Offline Mode to save Gemini quota.')
               }
-              className={`h-8 w-8 p-0 inline-flex items-center justify-center rounded-full border transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
+              className={`h-9 px-3 inline-flex items-center gap-1.5 rounded-lg border text-xs font-semibold transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
                 isOfflineMode
-                  ? 'bg-[#D97706]/10 dark:bg-[#F59E0B]/15 border-[#D97706]/40 dark:border-[#F59E0B]/40 text-[#B45309] dark:text-[#F59E0B]'
-                  : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#059669] dark:text-[#00A878]'
+                  ? 'bg-[#D97706]/10 dark:bg-[#F59E0B]/15 border-[#D97706]/35 dark:border-[#F59E0B]/35 text-[#B45309] dark:text-[#F59E0B]'
+                  : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
               }`}
             >
               {isOfflineMode ? (
                 <WifiOff className="w-3.5 h-3.5 stroke-[2]" />
               ) : (
-                <Wifi className="w-3.5 h-3.5 stroke-[1.75]" />
+                <Wifi className="w-3.5 h-3.5 stroke-[1.75] text-[#059669] dark:text-[#00A878]" />
               )}
+              <span className="hidden sm:inline">{isOfflineMode ? tr('Offline', 'Offline') : tr('Online', 'Online')}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setShowPlaybookGuide(true)}
-              aria-label={tr('Playbook Makro', 'Macro Playbook')}
               title={tr('Playbook Pre-News & 12 Hukum Makro', 'Pre-News & 12 Macro Rules Playbook')}
-              className="h-8 w-8 p-0 inline-flex items-center justify-center rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-xs font-semibold text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
             >
               <Info className="w-3.5 h-3.5 stroke-[1.75]" />
+              <span className="hidden sm:inline">{tr('Playbook', 'Playbook')}</span>
             </button>
 
             <button
               type="button"
               onClick={() => void runLiveAnalysis(true, snapshot, selectedEventId || undefined)}
               disabled={isRefreshing || isOfflineMode}
-              className="h-8 inline-flex items-center justify-center gap-1.5 px-3.5 rounded-full bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] hover:opacity-90 text-xs font-semibold transition-opacity disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+              className="h-9 inline-flex items-center justify-center gap-1.5 px-4 rounded-lg bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] hover:opacity-90 text-xs font-semibold transition-opacity disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
             >
               <RefreshCw className={`w-3.5 h-3.5 stroke-[2] ${isRefreshing ? 'animate-spin' : ''}`} />
               <span>
@@ -2032,121 +2159,63 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
           </div>
         </div>
 
-        {/* Row 2: Compact Monochrome Status Meta & 1-Line Wire Shortcut */}
-        <section
-          aria-label={tr('Status Feed & Konteks Pasar', 'Feed Status & Market Context')}
-          data-testid="macro-compact-top-status-card"
-          className="space-y-1.5 text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]"
+        {/* 1-Line Wire Bar */}
+        <div
+          data-testid="macro-supporting-context-section"
+          className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs"
         >
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span
-                data-testid="macro-projection-status-badge"
-                className={`font-sans font-bold uppercase tracking-wider ${
-                  isSelectedPrimaryReleased
-                    ? 'text-[#0F172A] dark:text-[#F2F4F7]'
-                    : 'text-[#E11D48] dark:text-[#E05260]'
-                }`}
-              >
-                {isSelectedPrimaryReleased
-                  ? clusterHasAnyActual
-                    ? 'POST-NEWS'
-                    : tr('MENUNGGU ACTUAL', 'PENDING ACTUAL')
-                  : lockInfo.isLockedT5M
-                  ? 'T-5M LOCK'
-                  : 'PRE-NEWS'}
+          {topBreaking ? (
+            <p className="min-w-0 flex-1 truncate text-[#526071] dark:text-[#929BA9]">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7] mr-2">
+                {topBreaking.source}
               </span>
-              <span aria-hidden="true">·</span>
-              <span
-                data-testid="macro-market-hours-badge"
-                className={`font-sans font-semibold uppercase tracking-wider ${
-                  confluenceData.isMarketOpen
-                    ? 'text-[#059669] dark:text-[#00A878]'
-                    : 'text-[#D97706] dark:text-[#F59E0B]'
-                }`}
-              >
-                {confluenceData.isMarketOpen
-                  ? tr('LIVE (SEN–JUM)', 'LIVE (MON–FRI)')
-                  : tr('TUTUP (AKHIR PEKAN)', 'CLOSED (WEEKEND)')}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span
-                data-testid="macro-rss-feed-health-badge"
-                title={effectiveRssHealth.sources
-                  .map((s) => `${s.name}: ${s.active ? `Aktif (${s.itemCount})` : 'Off'}`)
-                  .join(' · ')}
-              >
-                {effectiveRssHealth.activeCount}/{effectiveRssHealth.totalCount} RSS
-              </span>
-            </div>
-
-            <span data-testid="macro-market-sentiment-bar">
-              Wire{' '}
-              <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">{wireBreadth.bullish}B</span>{' '}
-              ·{' '}
-              <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">{wireBreadth.bearish}S</span>{' '}
-              · {wireBreadth.neutral}N
+              <span>{topBreaking.title}</span>
+            </p>
+          ) : (
+            <span className="text-xs text-[#526071] dark:text-[#929BA9] truncate">
+              {tr('Multi-RSS Wire: FinancialJuice · CNBC · MarketWatch · FXStreet', 'Multi-RSS Wire: FinancialJuice · CNBC · MarketWatch · FXStreet')}
             </span>
-          </div>
+          )}
 
-          {/* 1-Line Top Headline with Direct Jump to Tab 3 (Berita & Speech) */}
-          <div
-            data-testid="macro-supporting-context-section"
-            className="flex items-center justify-between gap-2 text-xs font-sans"
+          <button
+            type="button"
+            onClick={() => setActiveNewsTab('NEWS_SPEECH')}
+            className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {topBreaking ? (
-              <p className="min-w-0 flex-1 truncate text-[#526071] dark:text-[#929BA9]">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7] mr-1.5">
-                  {topBreaking.source}
-                </span>
-                <span>{topBreaking.title}</span>
-              </p>
-            ) : (
-              <span className="text-[11px] text-[#526071] dark:text-[#929BA9] truncate">
-                {tr('Sumber RSS: FinancialJuice · CNBC · MarketWatch · FXStreet', 'RSS: FinancialJuice · CNBC · MarketWatch · FXStreet')}
-              </span>
-            )}
+            {tr('Arsip Berita', 'Wire Feed')} ({monthlyBreakingItems.length}) →
+          </button>
+        </div>
 
+        {!isLiveCalendar && (
+          <div className="py-2 px-3.5 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#526071] dark:text-[#929BA9]">
+            {tr(
+              'Koneksi Kalender Live Gagal — Tekan Analisis Live untuk menyegarkan.',
+              'Live Calendar Connection Failed — Tap Live Sync to refresh.'
+            )}
+          </div>
+        )}
+
+        {supabaseFeedback && (
+          <div
+            data-testid="macro-supabase-feedback-banner"
+            className="flex items-center justify-between gap-3 py-2 px-3.5 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#526071] dark:text-[#929BA9]"
+          >
+            <span className="leading-snug">{supabaseFeedback.message}</span>
             <button
               type="button"
-              onClick={() => setActiveNewsTab('NEWS_SPEECH')}
-              className="text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:opacity-75 whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => setSupabaseFeedback(null)}
+              className="h-7 px-2.5 rounded-md bg-white dark:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] shrink-0 cursor-pointer"
             >
-              {tr('Berita & Fed', 'Wire & Fed')} ({monthlyBreakingItems.length}) →
+              {tr('Tutup', 'Dismiss')}
             </button>
           </div>
+        )}
 
-          {!isLiveCalendar && (
-            <div className="py-1.5 px-3 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] text-[#0F172A] dark:text-[#F2F4F7] font-sans">
-              {tr(
-                'Koneksi Kalender Live Gagal — Tekan Analisis Live untuk menyegarkan.',
-                'Live Calendar Connection Failed — Tap Live Sync to refresh.'
-              )}
-            </div>
-          )}
-
-          {supabaseFeedback && (
-            <div
-              data-testid="macro-supabase-feedback-banner"
-              className="flex items-center justify-between gap-3 py-1.5 px-3 rounded-lg bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] text-[#526071] dark:text-[#929BA9] font-sans"
-            >
-              <span className="leading-snug">{supabaseFeedback.message}</span>
-              <button
-                type="button"
-                onClick={() => setSupabaseFeedback(null)}
-                className="h-6 px-2.5 rounded-full bg-white dark:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] shrink-0 cursor-pointer"
-              >
-                {tr('Tutup', 'Dismiss')}
-              </button>
-            </div>
-          )}
-        </section>
-
-        {/* Row 3: Editorial Underline 3-View Switcher (Consistent with Signal Page) */}
+        {/* Underline 3-View Switcher (Clean Typographic Nav) */}
         <nav
           aria-label={tr('Menu 3 Tampilan Trade News', '3 Trade News Views Menu')}
           data-testid="macro-three-view-tabs"
-          className="flex items-center gap-5 overflow-x-auto no-scrollbar border-b border-[#E4E4E7] dark:border-[#20252D]"
+          className="flex items-center gap-6 overflow-x-auto no-scrollbar border-b border-[#E4E4E7] dark:border-[#20252D]"
         >
           {(
             [
@@ -2187,27 +2256,21 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                 type="button"
                 data-testid={`macro-view-tab-${tab.id.toLowerCase()}`}
                 onClick={() => setActiveNewsTab(tab.id)}
-                className={`pb-2.5 border-b-2 -mb-px text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none ${
+                className={`pb-2.5 border-b-2 -mb-px text-xs sm:text-[13px] font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none ${
                   isTabActive
                     ? 'border-[#0F172A] dark:border-white text-[#0F172A] dark:text-[#F2F4F7]'
                     : 'border-transparent text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
                 }`}
               >
                 <span>{tr(tab.titleId, tab.titleEn)}</span>
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono-numbers tabular-nums ${
-                    isTabActive
-                      ? 'bg-[#F4F4F5] dark:bg-[#161A22] text-[#0F172A] dark:text-[#F2F4F7]'
-                      : 'text-[#526071] dark:text-[#929BA9]'
-                  }`}
-                >
+                <span className="text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
                   {tab.badge}
                 </span>
               </button>
             );
           })}
         </nav>
-      </div>
+      </header>
 
       {/* =====================================================================
           VIEW 1: PRA-NEWS (FROZEN / OFF ONCE RELEASE ARRIVES)
@@ -2228,2002 +2291,1080 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             : preDomBias === 'SELL'
             ? 'text-[#E11D48] dark:text-[#E05260]'
             : 'text-[#0F172A] dark:text-[#F2F4F7]';
+        const preReasonsList = (() => {
+          const stored = isPreLockedOrOff
+            ? isEn
+              ? preSys?.reasonsEn
+              : preSys?.reasonsId
+            : isEn
+            ? activeMatrix.biasSummaryReasonsEn
+            : activeMatrix.biasSummaryReasonsId;
+          if (stored && stored.length > 0) return stored.slice(0, 3);
+
+          const pool =
+            preDomBias === 'BUY'
+              ? activeMatrix.buyArguments
+              : preDomBias === 'SELL'
+              ? activeMatrix.sellArguments
+              : [...activeMatrix.buyArguments.slice(0, 1), ...activeMatrix.sellArguments.slice(0, 1)];
+          const extracted = pool
+            .filter((a) => !a.tag.startsWith('SKENARIO KONTRA'))
+            .slice(0, 3)
+            .map((a) => (isEn ? a.textEn : a.textId));
+          if (extracted.length > 0) return extracted;
+
+          const fallbackThesis = isEn
+            ? preSys?.thesisEn || activeMatrix.finalTakeEn
+            : preSys?.thesisId || activeMatrix.finalTakeId;
+          return fallbackThesis ? [stripBiasRepetition(fallbackThesis)] : [];
+        })();
 
         return (
           <>
-      {/* SECTION 02 — PRA-NEWS BIAS DOMINAN & ANTI-SWEEP PROTOCOL */}
-      <section
-        aria-label={tr('Pra-News Bias Dominan', 'Pre-News Dominant Bias')}
-        data-testid="macro-tab-view-pre-news"
-        className="space-y-5 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
-      >
-        {isPreOff && preSys && (
-          <div
-            data-testid="macro-pre-news-off-banner"
-            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] px-3.5 py-2.5 text-xs"
-          >
-            <div className="min-w-0 space-y-0.5">
-              <span className="font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7] block">
-                {tr('PRA-NEWS OFF · PERSENTASE TERKUNCI SEBELUM RILIS', 'PRE-NEWS OFF · LOCKED AT PRE-RELEASE')}
-              </span>
-              <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                {tr(
-                  'Berita sudah rilis — tampilan Pra-News berhenti & tidak ikut berubah oleh data Actual. Evaluasi hasil Actual berada di menu Post-News.',
-                  'News is already released — Pre-News stays frozen and unaffected by Actual data. Check Actual evaluation in Post-News.'
-                )}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setActiveNewsTab('POST_NEWS')}
-              className="h-8 px-3.5 py-1 rounded-full bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
+            {/* LAYER 1: HERO DECISION CARD */}
+            <section
+              aria-label={tr('Pra-News Bias Dominan', 'Pre-News Dominant Bias')}
+              data-testid="macro-tab-view-pre-news"
+              className="space-y-5"
             >
-              {tr('Buka 2. Post-News →', 'Open 2. Post-News →')}
-            </button>
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-              {isPreOff
-                ? tr('BIAS PRA-NEWS (OFF · TERKUNCI)', 'PRE-NEWS BIAS (OFF · FROZEN)')
-                : preSys?.phase === 'T5M_LOCKED'
-                ? tr('BIAS PRA-NEWS (LOCK T-5M)', 'PRE-NEWS BIAS (T-5M LOCK)')
-                : tr('BIAS PRA-NEWS (AKTIF)', 'PRE-NEWS BIAS (ACTIVE)')}
-            </h2>
-
-            <span className="text-[#526071] dark:text-[#929BA9]" aria-hidden="true">
-              ·
-            </span>
-
-            <span
-              data-testid="macro-top-movement-status-badge"
-              className="inline-flex items-center px-2 py-0.5 rounded bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none text-[10px] font-semibold uppercase tracking-wider font-mono-numbers tabular-nums text-[#0F172A] dark:text-[#F2F4F7]"
-            >
-              {isEn ? dualHorizon.movementBadgeEn : dualHorizon.movementBadgeId}
-            </span>
-
-            {dualHorizon.isPricedIn && (
-              <span
-                data-testid="macro-priced-in-badge"
-                className="inline-flex items-center px-2 py-0.5 rounded bg-white dark:bg-[#101318] border border-[#D97706]/35 dark:border-[#F59E0B]/35 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none text-[10px] font-semibold uppercase tracking-wider font-mono-numbers tabular-nums text-[#D97706] dark:text-[#F59E0B]"
-              >
-                PRICED-IN 6H ({dualHorizon.move6hUsd >= 0 ? '+' : ''}${dualHorizon.move6hUsd.toFixed(1)})
-              </span>
-            )}
-
-            {dualHorizon.hasSpeechEvent && (
-              <span
-                data-testid="macro-speech-event-badge"
-                className="inline-flex items-center px-2 py-0.5 rounded bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none text-[10px] font-semibold uppercase tracking-wider font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]"
-              >
-                SPEECH / FOMC WINDOW
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowTargetSelector(true)}
-            className="h-8 sm:h-9 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/40 dark:hover:border-white/40 text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-          >
-            <span>
-              {tr('Target Rilis (14H)', 'Target Release (14D)')} · {allEventGroups.length}
-            </span>
-            <ChevronDown className="w-3.5 h-3.5 stroke-[2] text-[#526071] dark:text-[#929BA9]" />
-          </button>
-        </div>
-
-        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-5">
-          <div className="space-y-3.5 min-w-0 flex-1">
-            <div className="space-y-1">
-              <p className="text-xs sm:text-sm font-medium text-[#0F172A] dark:text-[#F2F4F7] leading-snug">
-                {activeClusterTitles}
-              </p>
-              <p className="text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
-                {formatTimestampWib(primaryEv.date, isEn ? 'en' : 'id')}{' '}
-                <span className="font-sans">
-                  ·{' '}
-                  {simultaneousCount > 1
-                    ? tr(`${simultaneousCount} Rilis Bersamaan`, `${simultaneousCount} Simultaneous Releases`)
-                    : pillarBadgeLabel(primaryEv.pillar)}
-                  {' '}· Fcst {preSys?.forecast || primaryEv.forecast || '—'} · Prev {preSys?.previous || primaryEv.previous || '—'}
-                </span>
-              </p>
-            </div>
-
-            <div className="space-y-2.5 max-w-xl">
-              <div className="flex flex-wrap items-baseline gap-2.5">
-                <span
-                  data-testid="macro-pre-news-dominant-bias"
-                  className={`text-3xl sm:text-4xl font-bold tracking-tight font-mono-numbers tabular-nums ${preDomColorClass}`}
-                >
-                  {preDomBias} {preDomProb}%
-                </span>
-
-                {!isPreOff && activeMatrix.dynamicPivotTriggered && (
-                  <span
-                    className={`text-xs font-bold uppercase tracking-wider ${
-                      preDomBias === 'BUY'
-                        ? 'text-[#059669] dark:text-[#00A878]'
-                        : 'text-[#E11D48] dark:text-[#E05260]'
-                    }`}
-                  >
-                    · {tr('PINDAH HALUAN', 'PIVOT OVERRIDE')}
-                  </span>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#F4F4F5] dark:bg-[#161A22]">
-                  <div
-                    style={{ width: `${preBuyProb}%` }}
-                    className="bg-[#059669] dark:bg-[#00A878] transition-all duration-200"
-                  />
-                  <div
-                    style={{ width: `${preMixProb}%` }}
-                    className="bg-[#D4D4D8] dark:bg-[#3A4250] transition-all duration-200"
-                  />
-                  <div
-                    style={{ width: `${preSellProb}%` }}
-                    className="bg-[#E11D48] dark:bg-[#E05260] transition-all duration-200"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between text-[11px] font-mono-numbers tabular-nums">
-                  <span className="font-semibold text-[#059669] dark:text-[#00A878]">
-                    BUY {preBuyProb}%
-                  </span>
-                  <span className="font-semibold text-[#526071] dark:text-[#929BA9]">
-                    MIXED {preMixProb}%
-                  </span>
-                  <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
-                    SELL {preSellProb}%
-                  </span>
-                </div>
-              </div>
-
-              <p
-                data-testid="macro-bias-expectation-microcopy"
-                className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify"
-              >
-                {tr(
-                  'Probabilitas Pra-News terkunci sebelum rilis berdasarkan konsensus Forecast vs Previous & konteks sebelum rilis.',
-                  'Pre-News probabilities lock prior to release based on Forecast vs Previous consensus & pre-release context.'
-                )}
-              </p>
-            </div>
-
-            {!isPreOff && antiSweepReasons.length > 0 ? (
-              <div
-                data-testid="macro-anti-sweep-alert"
-                className="rounded-lg bg-white dark:bg-[#101318] border border-[#D97706]/35 dark:border-[#F59E0B]/35 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none px-3.5 py-2.5 space-y-1.5"
-              >
-                <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#D97706] dark:text-[#F59E0B]">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#D97706] dark:text-[#F59E0B]" />
-                  <span>
-                    {tr(
-                      `PROTOKOL ANTI-SWEEP: JANGAN INSTANT ${antiSweepVerb} DI DETIK KE-0`,
-                      `ANTI-SWEEP PROTOCOL: DO NOT INSTANT ${antiSweepVerb} AT SECOND 0`
-                    )}
-                  </span>
-                </div>
-                <ul className="space-y-1.5 text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed">
-                  {antiSweepReasons.map((reason, idx) => (
-                    <li key={idx} className="flex items-start gap-2">
-                      <span className="font-mono-numbers shrink-0 text-[#D97706] dark:text-[#F59E0B]" aria-hidden="true">
-                        —
-                      </span>
-                      <span className="text-[#0F172A] dark:text-[#F2F4F7] text-editorial-justify">{reason}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : (
-              !isPreOff &&
-              activeMatrix.preNewsFlow &&
-              (activeMatrix.preNewsFlow.fomcBlackoutActive ||
-                activeMatrix.preNewsFlow.consensusTightness === 'TIGHT' ||
-                (activeMatrix.preNewsFlow.goldPositioning?.isAvailable &&
-                  activeMatrix.preNewsFlow.goldPositioning.state !== 'NEUTRAL')) && (
-                <p
-                  data-testid="macro-prenews-meta-line"
-                  className="text-xs text-[#526071] dark:text-[#929BA9] leading-snug"
-                >
-                  {[
-                    activeMatrix.preNewsFlow.fomcBlackoutActive
-                      ? tr('FOMC Blackout Aktif', 'FOMC Blackout Active')
-                      : null,
-                    activeMatrix.preNewsFlow.consensusTightness === 'TIGHT'
-                      ? tr('Konsensus Ketat (Rawan Whipsaw)', 'Tight Consensus (Whipsaw Risk)')
-                      : null,
-                    activeMatrix.preNewsFlow.goldPositioning?.isAvailable &&
-                    activeMatrix.preNewsFlow.goldPositioning.state === 'CROWDED_HIGH'
-                      ? `GC=F 3D Crowded Long (+${activeMatrix.preNewsFlow.goldPositioning.change3dPercent.toFixed(2)}%)`
-                      : activeMatrix.preNewsFlow.goldPositioning?.isAvailable &&
-                        activeMatrix.preNewsFlow.goldPositioning.state === 'OVERSOLD_LOW'
-                      ? `GC=F 3D Oversold (${activeMatrix.preNewsFlow.goldPositioning.change3dPercent.toFixed(2)}%)`
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </p>
-              )
-            )}
-          </div>
-
-          {/* 3. Unboxed 3-Phase Release Timer Column */}
-          <div
-            data-testid="macro-release-phase-timer"
-            className="lg:w-[290px] lg:text-right shrink-0 pt-4 lg:pt-0 border-t lg:border-t-0 lg:border-l border-[#E4E4E7] dark:border-[#20252D] lg:pl-6 space-y-1.5"
-          >
-            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] block text-[#526071] dark:text-[#929BA9]">
-              {releaseTimerPhase === 'PHASE_2_SPIKE_ZONE'
-                ? tr('ZONA RAWAN SPIKE · TAHAN ENTRY', 'SPIKE RISK ZONE · HOLD ENTRY')
-                : releaseTimerPhase === 'PHASE_3_SWEEP'
-                ? tr('FASE LIQUIDITY SWEEP (0–3 MENIT)', 'LIQUIDITY SWEEP PHASE (0–3 MIN)')
-                : releaseTimerPhase === 'PHASE_4_CONFIRM'
-                ? tr('FASE KONFIRMASI PASCA-SPIKE', 'POST-SPIKE CONFIRMATION PHASE')
-                : tr('MENUJU RILIS', 'COUNTDOWN')}
-            </span>
-
-            <span
-              className={`text-2xl sm:text-3xl font-bold font-mono-numbers tabular-nums block ${
-                isSelectedPrimaryReleased
-                  ? 'text-[#0F172A] dark:text-[#F2F4F7]'
-                  : 'text-[#E11D48] dark:text-[#E05260]'
-              }`}
-            >
-              {releaseTimerDisplayValue}
-            </span>
-
-            {lockInfo.isLockedT5M && !isSelectedPrimaryReleased && (
-              <span className="text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
-                {tr('T-5M Final Lock Aktif', 'T-5M Final Lock Active')}
-              </span>
-            )}
-
-            {releaseTimerPhase === 'PHASE_2_SPIKE_ZONE' && (
-              <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-snug">
-                {tr(
-                  'Hindari pending order terlalu dekat dengan harga berjalan karena spread melebar.',
-                  'Avoid placing pending orders too close to current price due to widening spread.'
-                )}
-              </p>
-            )}
-
-            {releaseTimerPhase === 'PHASE_3_SWEEP' && (
-              <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-snug">
-                {tr(
-                  'Dilarang instant entry — tunggu spike selesai menyapu likuiditas high/low terlebih dahulu.',
-                  'No instant entry — wait for the spike to finish sweeping high/low liquidity first.'
-                )}
-              </p>
-            )}
-
-            {releaseTimerPhase === 'PHASE_4_CONFIRM' && (
-              <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-snug">
-                {activeMatrix.dominantBias === 'SELL'
-                  ? tr(
-                      'Validasi pembentukan Lower High di bawah puncak spike sebelum entry SELL.',
-                      'Validate a Lower High below the spike peak before entering SELL.'
-                    )
-                  : activeMatrix.dominantBias === 'BUY'
-                  ? tr(
-                      'Validasi pembentukan Higher Low di atas dasar spike sebelum entry BUY.',
-                      'Validate a Higher Low above the spike low before entering BUY.'
-                    )
-                  : tr(
-                      'Validasi Lower High (untuk SELL) atau Higher Low (untuk BUY) di bawah/atas puncak spike sebelum entry.',
-                      'Validate a Lower High (for SELL) or Higher Low (for BUY) below/above the spike extreme before entry.'
-                    )}
-              </p>
-            )}
-          </div>
-        </div>
-
-        {/* Seamless Two-Horizon Analysis */}
-        <div
-          data-testid="macro-dual-horizon-box"
-          className="pt-4 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-3.5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-                {tr('PEMISAHAN 2 HORIZON ANALISIS', 'DUAL-HORIZON ANALYSIS')}
-              </span>
-
-              {!isSelectedPrimaryReleased ? (
-                <span
-                  data-testid="macro-prerelease-live-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#059669]/10 dark:bg-[#00A878]/15 border border-[#059669]/25 dark:border-[#00A878]/30 text-[10px] font-semibold uppercase tracking-wider text-[#059669] dark:text-[#00A878]"
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#059669] dark:bg-[#00A878]" />
-                  <span>
-                    {lockInfo.isLockedT5M
-                      ? tr('FINAL T-5M LOCK', 'FINAL T-5M LOCK')
-                      : tr('PRA-RILIS REAL-TIME', 'PRE-RELEASE REAL-TIME')}
-                  </span>
-                </span>
-              ) : activeFrozenPreRelease ? (
-                <span
-                  data-testid="macro-prerelease-frozen-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F4F4F5] dark:bg-[#161A22] border border-[#E4E4E7] dark:border-[#2B313C] text-[10px] font-semibold uppercase tracking-wider font-mono-numbers tabular-nums text-[#0F172A] dark:text-[#F2F4F7]"
-                  title={
-                    activeFrozenPreRelease.source === 'SUPABASE_PRE_RELEASE'
-                      ? tr(
-                          'Catatan Pra-Rilis dipulihkan dari arsip server sebelum jam rilis (dibekukan / offline).',
-                          'Pre-Release snapshot restored from pre-release server archive (frozen / offline).'
-                        )
-                      : tr(
-                          'Catatan Pra-Rilis dikunci otomatis sebelum jam rilis agar tidak berubah setelah news terjadi.',
-                          'Pre-Release snapshot automatically frozen prior to release time so it never drifts post-news.'
-                        )
-                  }
-                >
-                  <Lock className="w-2.5 h-2.5 stroke-[2.2]" />
-                  <span>
-                    {tr('PRA-RILIS DIKUNCI (OFFLINE)', 'PRE-RELEASE FROZEN (OFFLINE)')} ·{' '}
-                    {formatLiveUpdateClockWib(activeFrozenPreRelease.capturedAtIso)}
-                  </span>
-                </span>
-              ) : isCheckingRemotePreRelease ? (
-                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9]">
-                  <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                  <span>{tr('MEMERIKSA ARSIP PRA-RILIS...', 'CHECKING PRE-RELEASE ARCHIVE...')}</span>
-                </span>
-              ) : (
-                <span
-                  data-testid="macro-prerelease-unrecorded-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#D97706]/10 border border-[#D97706]/30 text-[10px] font-semibold uppercase tracking-wider text-[#B45309] dark:text-[#F59E0B]"
-                >
-                  <Lock className="w-2.5 h-2.5 stroke-[2]" />
-                  <span>{tr('PRA-RILIS TIDAK TEREKAM', 'PRE-RELEASE NOT RECORDED')}</span>
-                </span>
-              )}
-            </div>
-
-            {manualAmdOverride !== 'AUTO' && manualAmdOptionMeta ? (
-              <span
-                data-testid="macro-synced-amd-override-badge"
-                className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7]"
-              >
-                <Lock className="w-3 h-3 stroke-[2]" />
-                <span>
-                  {tr('AMD MANUAL:', 'AMD MANUAL:')}{' '}
-                  {isEn ? manualAmdOptionMeta.labelEn : manualAmdOptionMeta.labelId}
-                </span>
-              </span>
-            ) : hasConfluenceCandles && amdState ? (
-              <span
-                data-testid="macro-auto-amd-status-badge"
-                className="text-[10px] font-semibold uppercase tracking-wider font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]"
-              >
-                AMD ENGINE: {amdState.phase} · {amdState.gatekeeperStatus}
-              </span>
-            ) : null}
-          </div>
-
-          {isPreReleaseUnrecorded ? (
-            <div
-              data-testid="macro-prerelease-unrecorded-notice"
-              className="rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13] px-4 py-3.5 space-y-1.5"
-            >
-              <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                {tr(
-                  'Catatan Pra-Rilis untuk jadwal news ini tidak terekam sebelum waktu rilis.',
-                  'Pre-Release notes for this release were not captured before release time.'
-                )}
-              </p>
-              <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                {tr(
-                  'Aplikasi baru dibuka setelah jadwal rilis lewat, sehingga kondisi RSS, DXY/Yield, dan Katalis Awal sebelum rilis tidak ditampilkan agar tidak tercampur dengan data pasca-rilis. Gunakan data Post-News (Actual vs Forecast) di atas untuk evaluasi, atau pilih news mendatang untuk pemantauan Pra-Rilis secara real-time.',
-                  'The app was opened after the release timestamp passed, so pre-release RSS, DXY/Yield, and Initial Catalyst readings are intentionally withheld to avoid mixing post-release live data. Use the Post-News (Actual vs Forecast) card above, or select an upcoming release for real-time Pre-Release tracking.'
-                )}
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-[#E4E4E7] dark:divide-[#20252D] border-y border-[#E4E4E7] dark:border-[#20252D]">
-                {/* a) KATALIS AWAL / ARAH DORONGAN AWAL */}
+              {isPreOff && preSys && (
                 <div
-                  data-testid="macro-initial-catalyst-card"
-                  className="py-3 sm:pr-5 space-y-1.5"
+                  data-testid="macro-pre-news-off-banner"
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl bg-[#FAFAFA] dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] px-4 py-3 text-xs"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9]">
-                      {tr('KATALIS AWAL (ARAH DORONGAN AWAL)', 'INITIAL CATALYST (OPENING PUSH)')}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <span className="font-bold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7] block">
+                      {tr('PRA-NEWS OFF · PERSENTASE TERKUNCI SEBELUM RILIS', 'PRE-NEWS OFF · LOCKED AT PRE-RELEASE')}
                     </span>
-                    <span
-                      className={`text-xs font-bold font-mono-numbers tabular-nums ${
-                        dualHorizon.initialCatalystBias === 'BUY'
-                          ? 'text-[#059669] dark:text-[#00A878]'
-                          : dualHorizon.initialCatalystBias === 'SELL'
-                          ? 'text-[#E11D48] dark:text-[#E05260]'
-                          : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                      }`}
-                    >
-                      {isEn ? dualHorizon.initialCatalystLabelEn : dualHorizon.initialCatalystLabelId}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                    {isEn ? dualHorizon.initialCatalystReasonEn : dualHorizon.initialCatalystReasonId}
-                  </p>
-                </div>
-
-                {/* b) BIAS UTAMA SESI (HASIL AKHIR) */}
-                <div
-                  data-testid="macro-session-bias-card"
-                  className="py-3 sm:pl-5 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9]">
-                      {tr('BIAS UTAMA SESI (HASIL AKHIR)', 'MAIN SESSION BIAS (FINAL OUTCOME)')}
-                    </span>
-                    <span
-                      className={`text-xs font-bold font-mono-numbers tabular-nums ${
-                        dualHorizon.sessionPrimaryBias === 'BUY'
-                          ? 'text-[#059669] dark:text-[#00A878]'
-                          : dualHorizon.sessionPrimaryBias === 'SELL'
-                          ? 'text-[#E11D48] dark:text-[#E05260]'
-                          : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                      }`}
-                    >
-                      {dualHorizon.sessionPrimaryBias} {dualHorizon.sessionPrimaryProbability}%
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                    {isEn ? dualHorizon.sessionPrimaryReasonEn : dualHorizon.sessionPrimaryReasonId}
-                  </p>
-                </div>
-              </div>
-
-              <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                {isEn ? dualHorizon.movementSummaryEn : dualHorizon.movementSummaryId}
-              </p>
-            </>
-          )}
-
-          {/* 3. Peta Manipulasi & Target Spike (Collapsible Bridge to Cycle & Confluence) */}
-          {!isPreReleaseUnrecorded && (
-          <div
-            data-testid="macro-manipulation-map-box"
-            className="rounded-lg bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none overflow-hidden"
-          >
-            <button
-              type="button"
-              data-testid="macro-manipulation-map-toggle"
-              aria-expanded={showManipulationMap}
-              onClick={() => setShowManipulationMap((prev) => !prev)}
-              className="w-full min-h-[46px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-            >
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#0F172A] dark:text-[#F2F4F7]">
-                    {tr(
-                      'PETA MANIPULASI & TARGET SPIKE',
-                      'MANIPULATION MAP & SPIKE TARGETS'
-                    )}
-                  </span>
-                  {hasConfluenceLevels && spikeTargetMap.hasValidData && (
-                    <span
-                      data-testid="macro-spike-overall-status-badge"
-                      className={`text-[10px] font-mono-numbers tabular-nums font-bold uppercase tracking-wider ${
-                        spikeTargetMap.spikeTracking.overallState === 'SWEPT'
-                          ? 'text-[#059669] dark:text-[#00A878]'
-                          : spikeTargetMap.spikeTracking.overallState === 'IN_ZONE'
-                          ? 'text-[#D97706] dark:text-[#F59E0B]'
-                          : 'text-[#526071] dark:text-[#929BA9]'
-                      }`}
-                    >
-                      ·{' '}
-                      {spikeTargetMap.spikeTracking.overallState === 'SWEPT'
-                        ? tr('SUDAH TERSAPU (SIAP FASE 2)', 'SWEPT (READY PHASE 2)')
-                        : spikeTargetMap.spikeTracking.overallState === 'IN_ZONE'
-                        ? tr('DI ZONA POI / SEDANG DIUJI', 'IN POI ZONE / TESTING')
-                        : tr('MENUNGGU SAPUAN', 'PENDING SWEEP')}
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] leading-snug break-words">
-                  {effectiveSpikeSummaryLevels
-                    ? dualHorizon.initialCatalystBias === 'BUY' &&
-                      dualHorizon.sessionPrimaryBias === 'SELL'
-                      ? tr(
-                          `Zona Risiko Sweep Atas (Tunggu SELL): BSL $${effectiveSpikeSummaryLevels.bslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`,
-                          `Upside Sweep Risk Zone (Wait for SELL): BSL $${effectiveSpikeSummaryLevels.bslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`
-                        )
-                      : dualHorizon.initialCatalystBias === 'SELL' &&
-                        dualHorizon.sessionPrimaryBias === 'BUY'
-                      ? tr(
-                          `Zona Risiko Sweep Bawah (Tunggu BUY): SSL $${effectiveSpikeSummaryLevels.sslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`,
-                          `Downside Sweep Risk Zone (Wait for BUY): SSL $${effectiveSpikeSummaryLevels.sslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`
-                        )
-                      : dualHorizon.sessionPrimaryBias === 'SELL'
-                      ? tr(
-                          `Zona Risiko Sweep Atas (Fokus SELL): BSL $${effectiveSpikeSummaryLevels.bslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`,
-                          `Upside Sweep Risk Zone (Focus SELL): BSL $${effectiveSpikeSummaryLevels.bslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`
-                        )
-                      : dualHorizon.sessionPrimaryBias === 'BUY'
-                      ? tr(
-                          `Zona Risiko Sweep Bawah (Fokus BUY): SSL $${effectiveSpikeSummaryLevels.sslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`,
-                          `Downside Sweep Risk Zone (Focus BUY): SSL $${effectiveSpikeSummaryLevels.sslPrice.toFixed(2)} → POI $${effectiveSpikeSummaryLevels.poiLow.toFixed(2)}–$${effectiveSpikeSummaryLevels.poiHigh.toFixed(2)}`
-                        )
-                      : tr(
-                          `Batas Likuiditas Sesi: BSL $${effectiveSpikeSummaryLevels.bslPrice.toFixed(2)} / SSL $${effectiveSpikeSummaryLevels.sslPrice.toFixed(2)}`,
-                          `Session Liquidity Bounds: BSL $${effectiveSpikeSummaryLevels.bslPrice.toFixed(2)} / SSL $${effectiveSpikeSummaryLevels.sslPrice.toFixed(2)}`
-                        )
-                    : confluenceData.isLoading || confluenceData.isRefreshing
-                    ? tr(
-                        'Target Sapuan: Menyinkronkan BSL/SSL XAU/USD...',
-                        'Sweep Target: Syncing XAU/USD BSL/SSL...'
-                      )
-                    : tr(
-                        'Target Sapuan: Ketuk untuk detail & sinkronisasi BSL/SSL',
-                        'Sweep Target: Tap for details & BSL/SSL sync'
-                      )}
-                </p>
-              </div>
-
-              <span className="w-7 h-7 rounded-full bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] inline-flex items-center justify-center shrink-0">
-                <ChevronDown
-                  className={`w-3.5 h-3.5 text-[#526071] dark:text-[#929BA9] transition-transform duration-300 ease-out ${
-                    showManipulationMap ? 'rotate-180' : 'rotate-0'
-                  }`}
-                />
-              </span>
-            </button>
-
-            <div
-              className={`grid transition-[grid-template-rows,opacity] duration-300 ease-out ${
-                showManipulationMap
-                  ? 'grid-rows-[1fr] opacity-100'
-                  : 'grid-rows-[0fr] opacity-0 pointer-events-none'
-              }`}
-            >
-              <div className="overflow-hidden">
-                <div className="px-4 pb-3.5 pt-3 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E4E4E7] dark:border-[#20252D]">
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-                      {tr('JEMBATAN CYCLE & CONFLUENCE', 'CYCLE & CONFLUENCE BRIDGE')}
-                    </span>
-                    <span className="text-[11px] font-mono-numbers tabular-nums font-semibold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7]">
-                      {hasConfluenceCandles && amdState
-                        ? `${amdState.isManualOverride ? 'MANUAL LOCK · ' : 'AUTO · '}${amdState.phase} · ${amdState.gatekeeperStatus}`
-                        : manualAmdOverride !== 'AUTO'
-                        ? `MANUAL LOCK · ${manualAmdOverride}`
-                        : tr('MENYINKRONKAN XAU/USD...', 'SYNCING XAU/USD...')}
-                    </span>
-                  </div>
-
-                  {/* 1) Penyebab Spike / Status Keselarasan */}
-                  <div className="space-y-1.5">
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9] block">
-                      {tr('1. Penyebab Spike & Deteksi Pra-Rilis', '1. Pre-Release Detection & Spike Triggers')}
-                    </span>
-                    {(dualHorizon.spikeTriggerReasonsId?.length ?? 0) > 0 ? (
-                      <ul className="space-y-1 text-xs leading-relaxed">
-                        {(isEn
-                          ? dualHorizon.spikeTriggerReasonsEn
-                          : dualHorizon.spikeTriggerReasonsId
-                        )?.map((reason, idx) => (
-                          <li key={idx} className="flex items-start gap-2">
-                            <span
-                              className="font-mono-numbers shrink-0 text-[#526071] dark:text-[#929BA9]"
-                              aria-hidden="true"
-                            >
-                              —
-                            </span>
-                            <span className="text-[#0F172A] dark:text-[#F2F4F7] text-editorial-justify">{reason}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <p className="text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                        {isEn ? dualHorizon.movementSummaryEn : dualHorizon.movementSummaryId}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* 2) Titik Akhir Spike & Otomasi Status Spike */}
-                  <div className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9]">
-                        {tr(
-                          '2. Titik Akhir Spike & Otomasi Status',
-                          '2. Spike Termination & Automated Status'
-                        )}
-                      </span>
-                      <span
-                        data-testid="macro-spike-map-subheader"
-                        className="text-[10px] sm:text-[11px] font-mono-numbers tabular-nums font-semibold text-[#526071] dark:text-[#929BA9]"
-                      >
-                        MAKRO TF 4H: {spikeTargetMap.macro4hPdZone} · TARGET SPIKE: TF 1H/15M (CAP 1.8x ATR)
-                      </span>
-                    </div>
-
-                    {/* Skenario Manipulasi 2 Fase Waktu */}
-                    <div
-                      data-testid="macro-manipulation-two-phases"
-                      className="rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13] p-3 space-y-2 text-xs leading-relaxed"
-                    >
-                      <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9] block">
-                        {tr('SKENARIO MANIPULASI & EKSPANSI INTRADAY', 'INTRADAY MANIPULATION & EXPANSION SCENARIO')}
-                      </span>
-                      <div className="space-y-1.5 font-mono-numbers tabular-nums">
-                        <p className="text-[#526071] dark:text-[#929BA9] text-editorial-justify">
-                          <span className="font-sans font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            {tr('Fase 1 (Menit 0–5 Rilis): ', 'Phase 1 (Min 0–5 Release): ')}
-                          </span>
-                          {isEn ? dualHorizon.phase1Minute0to5En : dualHorizon.phase1Minute0to5Id}
-                        </p>
-                        <p className="text-[#526071] dark:text-[#929BA9] pt-1.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-editorial-justify">
-                          <span className="font-sans font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            {tr('Fase 2 (Menit 15+ / Lanjutan): ', 'Phase 2 (Min 15+ / Continuation): ')}
-                          </span>
-                          {isEn ? dualHorizon.phase2Minute15PlusEn : dualHorizon.phase2Minute15PlusId}
-                        </p>
-                        {dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST' &&
-                          dualHorizon.sessionPrimaryBias !== 'MIXED' && (
-                            <p className="font-sans text-[11px] font-medium text-[#B45309] dark:text-[#F59E0B] pt-1.5 border-t border-[#E4E4E7] dark:border-[#20252D]">
-                              {tr(
-                                `Aturan Eksekusi: Potensi sapuan (sweep) BUKAN sinyal entry lawan arah di detik ke-0 — tetap fokus hanya cari ${dualHorizon.sessionPrimaryBias} searah Bias Utama.`,
-                                `Execution Rule: A potential liquidity sweep is NOT a 0-second counter-trend entry signal — stay focused strictly on ${dualHorizon.sessionPrimaryBias} with Main Bias.`
-                              )}
-                            </p>
-                          )}
-                      </div>
-                    </div>
-
-                    {hasConfluenceLevels && spikeTargetMap.hasValidData && amdState ? (
-                      <div
-                        data-testid="macro-spike-levels-status-grid"
-                        className="rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13] divide-y divide-[#E4E4E7] dark:divide-[#20252D] text-xs font-mono-numbers tabular-nums"
-                      >
-                        {/* Row 1: BSL Sesi & SSL Sesi */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-[#E4E4E7] dark:divide-[#20252D]">
-                          <div className="px-3 py-2.5 space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9]">
-                                {tr(
-                                  `BSL Sesi (${getSessionLabelId(spikeTargetMap.bslSourceSession)})`,
-                                  `Session BSL (${getSessionLabelId(spikeTargetMap.bslSourceSession)})`
-                                )}
-                              </span>
-                              <span
-                                className={`font-sans text-[10px] font-bold uppercase tracking-wider ${
-                                  spikeTargetMap.spikeTracking.bslState === 'SWEPT'
-                                    ? 'text-[#059669] dark:text-[#00A878]'
-                                    : spikeTargetMap.spikeTracking.bslState === 'IN_ZONE'
-                                    ? 'text-[#D97706] dark:text-[#F59E0B]'
-                                    : 'text-[#526071] dark:text-[#929BA9]'
-                                }`}
-                              >
-                                {spikeTargetMap.spikeTracking.bslState === 'SWEPT'
-                                  ? tr('TERSAPU', 'SWEPT')
-                                  : spikeTargetMap.spikeTracking.bslState === 'IN_ZONE'
-                                  ? tr('DIUJI LIVE', 'TESTING')
-                                  : tr('MENUNGGU', 'PENDING')}
-                              </span>
-                            </div>
-                            <div className="flex items-baseline justify-between gap-2">
-                              <span className="text-sm font-bold text-[#0F172A] dark:text-[#F2F4F7]">
-                                ${spikeTargetMap.bslPrice.toFixed(2)}
-                              </span>
-                              <span className="text-[11px] text-[#526071] dark:text-[#929BA9]">
-                                +${spikeTargetMap.spikeTracking.bslDistanceUsd.toFixed(2)} ·{' '}
-                                {spikeTargetMap.spikeTracking.bslCapRatioPct}% ATR Cap
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="px-3 py-2.5 space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9]">
-                                {tr(
-                                  `SSL Sesi (${getSessionLabelId(spikeTargetMap.sslSourceSession)})`,
-                                  `Session SSL (${getSessionLabelId(spikeTargetMap.sslSourceSession)})`
-                                )}
-                              </span>
-                              <span
-                                className={`font-sans text-[10px] font-bold uppercase tracking-wider ${
-                                  spikeTargetMap.spikeTracking.sslState === 'SWEPT'
-                                    ? 'text-[#059669] dark:text-[#00A878]'
-                                    : spikeTargetMap.spikeTracking.sslState === 'IN_ZONE'
-                                    ? 'text-[#D97706] dark:text-[#F59E0B]'
-                                    : 'text-[#526071] dark:text-[#929BA9]'
-                                }`}
-                              >
-                                {spikeTargetMap.spikeTracking.sslState === 'SWEPT'
-                                  ? tr('TERSAPU', 'SWEPT')
-                                  : spikeTargetMap.spikeTracking.sslState === 'IN_ZONE'
-                                  ? tr('DIUJI LIVE', 'TESTING')
-                                  : tr('MENUNGGU', 'PENDING')}
-                              </span>
-                            </div>
-                            <div className="flex items-baseline justify-between gap-2">
-                              <span className="text-sm font-bold text-[#0F172A] dark:text-[#F2F4F7]">
-                                ${spikeTargetMap.sslPrice.toFixed(2)}
-                              </span>
-                              <span className="text-[11px] text-[#526071] dark:text-[#929BA9]">
-                                -${spikeTargetMap.spikeTracking.sslDistanceUsd.toFixed(2)} ·{' '}
-                                {spikeTargetMap.spikeTracking.sslCapRatioPct}% ATR Cap
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Row 2: POI Lapis 1 & POI Lapis 2 */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-[#E4E4E7] dark:divide-[#20252D]">
-                          <div className="px-3 py-2.5 space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9]">
-                                {tr(
-                                  'POI Lapis 1 (FVG / OTE 0.57–0.70)',
-                                  'Layer 1 POI (FVG / OTE 0.57–0.70)'
-                                )}
-                              </span>
-                              <span
-                                className={`font-sans text-[10px] font-bold uppercase tracking-wider ${
-                                  spikeTargetMap.spikeTracking.layer1State === 'SWEPT'
-                                    ? 'text-[#059669] dark:text-[#00A878]'
-                                    : spikeTargetMap.spikeTracking.layer1State === 'IN_ZONE'
-                                    ? 'text-[#D97706] dark:text-[#F59E0B]'
-                                    : 'text-[#526071] dark:text-[#929BA9]'
-                                }`}
-                              >
-                                {spikeTargetMap.spikeTracking.layer1State === 'SWEPT'
-                                  ? tr('TERMITIGASI', 'MITIGATED')
-                                  : spikeTargetMap.spikeTracking.layer1State === 'IN_ZONE'
-                                  ? tr('DI ZONA POI', 'IN POI ZONE')
-                                  : tr('MENUNGGU', 'PENDING')}
-                              </span>
-                            </div>
-                            <div className="flex items-baseline justify-between gap-2">
-                              <span className="text-sm font-bold text-[#0F172A] dark:text-[#F2F4F7]">
-                                ${spikeTargetMap.layer1FvgOte.low.toFixed(2)} – $
-                                {spikeTargetMap.layer1FvgOte.high.toFixed(2)}
-                              </span>
-                              <span className="text-[11px] text-[#526071] dark:text-[#929BA9]">
-                                Δ ${spikeTargetMap.spikeTracking.layer1DistanceUsd.toFixed(2)}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="px-3 py-2.5 space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9]">
-                                {tr('POI Lapis 2 (Extreme OB)', 'Layer 2 POI (Extreme OB)')}
-                              </span>
-                              <span
-                                className={`font-sans text-[10px] font-bold uppercase tracking-wider ${
-                                  spikeTargetMap.spikeTracking.layer2State === 'SWEPT'
-                                    ? 'text-[#059669] dark:text-[#00A878]'
-                                    : spikeTargetMap.spikeTracking.layer2State === 'IN_ZONE'
-                                    ? 'text-[#D97706] dark:text-[#F59E0B]'
-                                    : 'text-[#526071] dark:text-[#929BA9]'
-                                }`}
-                              >
-                                {spikeTargetMap.spikeTracking.layer2State === 'SWEPT'
-                                  ? tr('TERMITIGASI', 'MITIGATED')
-                                  : spikeTargetMap.spikeTracking.layer2State === 'IN_ZONE'
-                                  ? tr('DI ZONA OB', 'IN OB ZONE')
-                                  : tr('CADANGAN', 'STANDBY')}
-                              </span>
-                            </div>
-                            <div className="flex items-baseline justify-between gap-2">
-                              <span className="text-sm font-bold text-[#0F172A] dark:text-[#F2F4F7]">
-                                ${spikeTargetMap.layer2ExtremeOb.low.toFixed(2)} – $
-                                {spikeTargetMap.layer2ExtremeOb.high.toFixed(2)}
-                              </span>
-                              <span className="text-[11px] text-[#526071] dark:text-[#929BA9]">
-                                Δ ${spikeTargetMap.spikeTracking.layer2DistanceUsd.toFixed(2)}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex flex-wrap items-center justify-between gap-2 py-1 text-xs text-[#526071] dark:text-[#929BA9]">
-                        <span>
-                          {confluenceData.isLoading || confluenceData.isRefreshing
-                            ? tr(
-                                'Menarik level BSL/SSL & POI OB/OTE XAU/USD dari Cycle & Confluence...',
-                                'Fetching XAU/USD BSL/SSL & OB/OTE levels from Cycle & Confluence...'
-                              )
-                            : confluenceData.twelveDataError ||
-                              tr(
-                                'Level BSL/SSL & OB/OTE belum tersedia karena data candle XAU/USD belum termuat.',
-                                'BSL/SSL & OB/OTE levels unavailable until XAU/USD candles are loaded.'
-                              )}
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void confluenceData.refresh(true)}
-                            disabled={confluenceData.isRefreshing}
-                            className="h-8 px-3.5 py-1 rounded-full bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/30 dark:hover:border-white/30 transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                          >
-                            {tr('Sync Candle', 'Sync Candles')}
-                          </button>
-                          {!hasConfluenceCandles && (
-                            <button
-                              type="button"
-                              onClick={() => confluenceData.loadSampleOrCachedCandles()}
-                              className="h-8 px-3.5 py-1 rounded-full bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                            >
-                              {tr('Muat Cache', 'Load Cache')}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 3) Alasan Teknis AMD */}
-                  <div className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1">
-                    <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9] block">
+                    <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                       {tr(
-                        '3. Alasan Teknis AMD & Likuiditas Sesi',
-                        '3. AMD Technical & Session Liquidity Rationale'
+                        'Berita sudah rilis — Pra-News dibekukan agar tidak tercampur data Actual. Lihat hasil evaluasi di Post-News.',
+                        'Release has occurred — Pre-News stays frozen. View post-release evaluation in Post-News.'
                       )}
-                    </span>
-                    {hasConfluenceCandles && amdState ? (
-                      <>
-                        <p className="text-xs font-medium text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                          {sessionLabelForAmd ? `${sessionLabelForAmd} · ` : ''}
-                          {amdState.headlineId}
-                        </p>
-                        <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                          {amdState.detailId} {amdState.nextSessionProjectionId}
-                        </p>
-                      </>
-                    ) : (
-                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                        {manualAmdOverride === 'ACCUMULATION'
-                          ? tr(
-                              'Manual AMD Override mengunci status ke Akumulasi: likuiditas menumpuk di batas kotak sesi sehingga rilis berita cenderung menyapu sisi lemah terlebih dahulu.',
-                              'Manual AMD Override locks state to Accumulation: liquidity builds along session box extremes so news tends to sweep stops first.'
-                            )
-                          : manualAmdOverride === 'MANIPULATION'
-                          ? tr(
-                              'Manual AMD Override mengunci status ke Manipulasi: pasar berada di fase sapuan likuiditas / Judas Swing; tunggu penolakan di POI sebelum mengikuti distribusi.',
-                              'Manual AMD Override locks state to Manipulation: market is in a Judas Swing liquidity sweep; wait for POI rejection before joining distribution.'
-                            )
-                          : tr(
-                              'Pembacaan AMD Gatekeeper otomatis akan melengkapi konteks likuiditas sesi segera setelah data candle XAU/USD aktif tersinkron.',
-                              'Automatic AMD Gatekeeper context completes session liquidity mapping once active XAU/USD candle data finishes syncing.'
-                            )}
-                      </p>
-                    )}
+                    </p>
                   </div>
-
-                  {/* 4) Audit Integrasi Cycle & Confluence (Spike Integration Audit) */}
-                  {hasConfluenceLevels && spikeTargetMap.hasValidData && (
-                    <div
-                      data-testid="macro-spike-integration-audit"
-                      className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9]">
-                          {tr(
-                            '4. Audit Integrasi Cycle & Confluence',
-                            '4. Cycle & Confluence Integration Audit'
-                          )}
-                        </span>
-                        <span
-                          className={`text-[10px] font-mono-numbers tabular-nums font-semibold ${
-                            confluenceData.isMarketOpen
-                              ? 'text-[#059669] dark:text-[#00A878]'
-                              : 'text-[#D97706] dark:text-[#F59E0B]'
-                          }`}
-                        >
-                          {confluenceData.isMarketOpen
-                            ? tr('LIVE MARKET (SENIN–JUMAT)', 'LIVE MARKET (MON–FRI)')
-                            : tr('PENUTUPAN JUMAT (SABTU–MINGGU TUTUP)', 'FRIDAY CLOSE (SAT–SUN CLOSED)')}{' '}
-                          · 4H ({spikeTargetMap.integrationAudit.candleCount4h}) · 1H ({spikeTargetMap.integrationAudit.candleCount1h}) · 15M ({spikeTargetMap.integrationAudit.candleCount15m})
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                        <span>
-                          Spot Acuan:{' '}
-                          <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            ${spikeTargetMap.spotPrice.toFixed(2)}
-                          </strong>
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          ATR(14) 1H:{' '}
-                          <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            ${spikeTargetMap.atr14_1h.toFixed(2)}
-                          </strong>
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          Radius Cap (1.8x):{' '}
-                          <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            ±${spikeTargetMap.maxSweepDistance.toFixed(2)}
-                          </strong>{' '}
-                          (${spikeTargetMap.lowerAtrCapPrice.toFixed(2)}–${spikeTargetMap.upperAtrCapPrice.toFixed(2)})
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          Priced-In 6H:{' '}
-                          <strong
-                            className={`font-semibold ${
-                              dualHorizon.isPricedIn
-                                ? 'text-[#D97706] dark:text-[#F59E0B]'
-                                : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                            }`}
-                          >
-                            {dualHorizon.move6hUsd >= 0 ? '+' : ''}${dualHorizon.move6hUsd.toFixed(2)}
-                          </strong>
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          Clamp ATR:{' '}
-                          <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            {spikeTargetMap.integrationAudit.isBslClampedByAtr ||
-                            spikeTargetMap.integrationAudit.isSslClampedByAtr ||
-                            spikeTargetMap.integrationAudit.isPoiClampedByAtr
-                              ? tr('Aktif (1.8x ATR)', 'Active (1.8x ATR)')
-                              : tr('Natural (Dalam Radius)', 'Natural (Within Cap)')}
-                          </strong>
-                        </span>
-                      </div>
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveNewsTab('POST_NEWS')}
+                    className="h-8 px-3.5 rounded-lg bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
+                  >
+                    {tr('Buka 2. Post-News →', 'Open 2. Post-News →')}
+                  </button>
                 </div>
-              </div>
-            </div>
-          </div>
-          )}
-        </div>
+              )}
 
-        {/* Bias History Overlay (Multi-Snapshot Probability Shift) */}
-        <div className="pt-1 space-y-2">
-          {biasHistory.length >= 2 ? (
-            <>
-              <button
-                type="button"
-                data-testid="macro-bias-history-toggle"
-                onClick={() => setShowBiasHistory((prev) => !prev)}
-                className="h-8 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/30 dark:hover:border-white/30 text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-              >
-                <span>
-                  {showBiasHistory
-                    ? tr(`Sembunyikan Riwayat Pergeseran Bias (${biasHistory.length})`, `Hide Bias Shift History (${biasHistory.length})`)
-                    : tr(`Lihat Riwayat Pergeseran Bias (${biasHistory.length})`, `View Bias Shift History (${biasHistory.length})`)}
-                </span>
-                {showBiasHistory ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              </button>
-
-              {showBiasHistory && (
-                <div
-                  data-testid="macro-bias-history-panel"
-                  className="pt-3 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#526071] dark:text-[#929BA9]">
-                    <span>{tr('Tren Pergeseran Probabilitas', 'Probability Shift Trajectory')}</span>
-                    <span className="font-mono-numbers tabular-nums">
-                      {biasHistory[0].dominantBias} ({Math.max(biasHistory[0].buyProbability, biasHistory[0].sellProbability, biasHistory[0].mixedProbability)}%) →{' '}
-                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                        {biasHistory[biasHistory.length - 1].dominantBias} ({Math.max(
-                          biasHistory[biasHistory.length - 1].buyProbability,
-                          biasHistory[biasHistory.length - 1].sellProbability,
-                          biasHistory[biasHistory.length - 1].mixedProbability
-                        )}%)
+              <div className="rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-4 sm:p-6 space-y-5">
+                {/* Card Header: Unboxed Target Metadata + Full-Width Horizontal Justified Release Strip */}
+                <div className="pb-4 border-b border-[#E4E4E7] dark:border-[#20252D] space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
+                      <span>
+                        {isPreOff
+                          ? tr('PRA-NEWS TERKUNCI', 'PRE-NEWS FROZEN')
+                          : preSys?.phase === 'T5M_LOCKED'
+                          ? tr('LOCK T-5M', 'T-5M LOCK')
+                          : tr('TARGET PRA-NEWS AKTIF', 'ACTIVE PRE-NEWS TARGET')}
                       </span>
-                    </span>
-                  </div>
-
-                  {/* Clean Monochrome SVG Trajectory */}
-                  <div className="w-full h-14">
-                    <svg
-                      viewBox="0 0 320 56"
-                      preserveAspectRatio="none"
-                      className="w-full h-full overflow-visible"
-                      aria-label={tr('Grafik riwayat pergeseran bias', 'Bias shift history chart')}
-                    >
-                      <line x1="0" y1="28" x2="320" y2="28" stroke="currentColor" className="text-[#E4E4E7] dark:text-[#20252D]" strokeWidth="1" strokeDasharray="3 3" />
-                      {(['buyProbability', 'sellProbability', 'mixedProbability'] as const).map((key) => {
-                        const strokeClass =
-                          key === 'buyProbability'
-                            ? 'text-[#059669] dark:text-[#00A878]'
-                            : key === 'sellProbability'
-                            ? 'text-[#E11D48] dark:text-[#E05260]'
-                            : 'text-[#526071] dark:text-[#929BA9]';
-                        const pts = biasHistory
-                          .map((pt, idx) => {
-                            const x = biasHistory.length === 1 ? 160 : (idx / (biasHistory.length - 1)) * 320;
-                            const y = 52 - (Math.max(0, Math.min(100, pt[key])) / 100) * 48;
-                            return `${x.toFixed(1)},${y.toFixed(1)}`;
-                          })
-                          .join(' ');
-                        return (
-                          <polyline
-                            key={key}
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.75"
-                            strokeLinejoin="round"
-                            strokeLinecap="round"
-                            className={strokeClass}
-                            points={pts}
-                          />
-                        );
-                      })}
-                    </svg>
-                  </div>
-
-                  <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-t border-[#E4E4E7] dark:border-[#20252D]">
-                    {[...biasHistory].reverse().slice(0, 6).map((pt, idx) => (
-                      <div
-                        key={`${pt.analyzedAt}-${idx}`}
-                        className="py-2 flex items-center justify-between gap-3 text-xs font-mono-numbers tabular-nums"
+                      <span aria-hidden="true">·</span>
+                      <span
+                        data-testid="macro-top-movement-status-badge"
+                        className="font-mono-numbers tabular-nums text-[#0F172A] dark:text-[#F2F4F7]"
                       >
-                        <div className="min-w-0 truncate text-[#526071] dark:text-[#929BA9]">
-                          <span>{formatTimestampWib(pt.analyzedAt, isEn ? 'en' : 'id')}</span>
-                          <span aria-hidden="true"> · </span>
-                          <span
-                            className={`font-sans font-semibold ${
-                              pt.isPostNews
-                                ? 'text-[#0F172A] dark:text-[#F2F4F7]'
-                                : 'text-[#E11D48] dark:text-[#E05260]'
-                            }`}
-                          >
-                            {pt.isPostNews ? 'Post-News' : 'Pre-News'}
+                        {isEn ? dualHorizon.movementBadgeEn : dualHorizon.movementBadgeId}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-numbers tabular-nums normal-case tracking-normal font-medium">
+                        {formatTimestampWib(primaryEv.date, isEn ? 'en' : 'id')}
+                      </span>
+                      {simultaneousCount > 1 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="normal-case tracking-normal font-medium">
+                            {tr(`${simultaneousCount} Rilis Bersamaan`, `${simultaneousCount} Simultaneous Releases`)}
                           </span>
-                        </div>
-                        <div className="shrink-0 flex items-center gap-2.5">
-                          <span
-                            className={`font-bold ${
-                              pt.dominantBias === 'BUY'
-                                ? 'text-[#059669] dark:text-[#00A878]'
-                                : pt.dominantBias === 'SELL'
-                                ? 'text-[#E11D48] dark:text-[#E05260]'
-                                : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                            }`}
-                          >
-                            {pt.dominantBias}
-                          </span>
-                          <span className="text-[#526071] dark:text-[#929BA9]">
-                            {pt.buyProbability}% / {pt.mixedProbability}% / {pt.sellProbability}%
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          ) : biasHistory.length === 1 ? (
-            <p className="text-[11px] text-[#526071] dark:text-[#929BA9]">
-              {tr(
-                'Titik histori bias pertama tercatat — overlay pergeseran multi-waktu muncul setelah pembaruan berikutnya.',
-                'First bias history snapshot recorded — multi-point shift overlay appears after the next refresh.'
-              )}
-            </p>
-          ) : null}
-        </div>
-      </section>
-
-      {/* SECTION 03 — INTERMARKET PULSE (SEAMLESS UNIFIED 2x2 GRID, DIRECT ON CANVAS) */}
-      <section
-        aria-label={tr('Intermarket Pulse', 'Intermarket Pulse')}
-        className="space-y-3 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-            {tr('INTERMARKET PULSE', 'INTERMARKET PULSE')}
-          </h2>
-          <div className="flex items-center gap-2 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
-            <span>
-              {tr('Live', 'Live')} ·{' '}
-              {formatLiveUpdateClockWib(
-                lastIntermarketSyncIso ||
-                  snapshot.intermarketPulse.dxy?.updatedAt ||
-                  snapshot.analyzedAt
-              )}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="font-sans">{tr('Ketuk untuk detail', 'Tap for details')}</span>
-          </div>
-        </div>
-
-        <div
-          data-testid="macro-intermarket-grid"
-          className="grid grid-cols-2 md:grid-cols-4 divide-x divide-y md:divide-y-0 divide-[#E4E4E7] dark:divide-[#20252D] border-y border-[#E4E4E7] dark:border-[#20252D]"
-        >
-          {intermarketList.map((asset) => {
-            const displayLabel =
-              asset.symbol === 'US02Y'
-                ? 'US02Y Yield'
-                : asset.symbol === 'US10Y'
-                ? 'US10Y Yield'
-                : asset.symbol === 'USOIL'
-                ? 'US Oil (WTI)'
-                : 'DXY';
-            const isAssetAvailable = asset.isAvailable !== false && asset.price > 0;
-            const formattedPrice = !isAssetAvailable
-              ? '—'
-              : asset.symbol === 'US02Y' || asset.symbol === 'US10Y'
-              ? `${asset.price.toFixed(3)}%`
-              : asset.symbol === 'USOIL'
-              ? `$${asset.price.toFixed(2)}`
-              : asset.price.toFixed(3);
-            const isUp = isAssetAvailable && asset.changePercent > 0;
-            const isDown = isAssetAvailable && asset.changePercent < 0;
-
-            return (
-              <button
-                key={asset.symbol}
-                type="button"
-                data-testid={`intermarket-card-${asset.symbol.toLowerCase()}`}
-                onClick={() => setSelectedIntermarketAsset(asset)}
-                className="text-left p-4 sm:py-4 sm:px-5 bg-transparent hover:bg-[#FAFAFA] dark:hover:bg-[#101318] transition-colors duration-150 min-h-[104px] flex flex-col justify-between gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-              >
-                <div className="flex items-center justify-between gap-1.5 w-full">
-                  <span className="text-xs font-semibold text-[#526071] dark:text-[#929BA9] truncate">
-                    {displayLabel}
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-0.5 text-xs font-semibold font-mono-numbers tabular-nums shrink-0 ${
-                      isUp
-                        ? 'text-[#059669] dark:text-[#00A878]'
-                        : isDown
-                        ? 'text-[#E11D48] dark:text-[#E05260]'
-                        : 'text-[#526071] dark:text-[#929BA9]'
-                    }`}
-                  >
-                    {isUp ? (
-                      <ArrowUpRight className="w-3.5 h-3.5 stroke-[2]" />
-                    ) : isDown ? (
-                      <ArrowDownRight className="w-3.5 h-3.5 stroke-[2]" />
-                    ) : (
-                      <Minus className="w-3.5 h-3.5 stroke-[2]" />
-                    )}
-                    <span>
-                      {!isAssetAvailable
-                        ? '0.00%'
-                        : isUp
-                        ? `+${asset.changePercent.toFixed(2)}%`
-                        : `${asset.changePercent.toFixed(2)}%`}
-                    </span>
-                  </span>
-                </div>
-
-                <div className="text-xl sm:text-2xl font-bold font-mono-numbers tabular-nums tracking-tight text-[#0F172A] dark:text-[#F2F4F7]">
-                  {formattedPrice}
-                </div>
-
-                <div className="flex items-center justify-between gap-2 pt-1 w-full">
-                  <span
-                    data-testid={`intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
-                    className={`inline-flex items-center text-[10px] font-semibold uppercase tracking-wider ${
-                      asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                        ? 'text-[#059669] dark:text-[#00A878]'
-                        : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                        ? 'text-[#E11D48] dark:text-[#E05260]'
-                        : 'text-[#526071] dark:text-[#929BA9]'
-                    }`}
-                  >
-                    {asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                      ? 'BULLISH XAU'
-                      : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                      ? 'BEARISH XAU'
-                      : tr('NETRAL XAU', 'NEUTRAL XAU')}
-                  </span>
-                  <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] font-medium">
-                    {tr('Detail', 'Detail')}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        {(activeMatrix.preNewsFlow?.yieldCurve ||
-          (snapshot.intermarketPulse.us10y?.isAvailable !== false &&
-            snapshot.intermarketPulse.us10y?.price > 0 &&
-            us02yPulse.isAvailable !== false &&
-            us02yPulse.price > 0) ||
-          snapshot.intermarketPulse.vix?.isAvailable ||
-          snapshot.intermarketPulse.goldPositioning?.isAvailable) && (
-          <div
-            data-testid="macro-intermarket-context-bar"
-            className="pt-1 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums"
-          >
-            {(() => {
-              const liveSpread =
-                snapshot.intermarketPulse.us10y?.isAvailable !== false &&
-                snapshot.intermarketPulse.us10y?.price > 0 &&
-                us02yPulse.isAvailable !== false &&
-                us02yPulse.price > 0
-                  ? Number((snapshot.intermarketPulse.us10y.price - us02yPulse.price).toFixed(3))
-                  : activeMatrix.preNewsFlow?.yieldCurve?.spread2s10s ?? null;
-              if (liveSpread === null || !Number.isFinite(liveSpread)) return null;
-              return (
-                <span>
-                  <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">2s10s:</span>{' '}
-                  <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                    {liveSpread >= 0 ? '+' : ''}
-                    {liveSpread.toFixed(2)}%
-                  </span>
-                </span>
-              );
-            })()}
-            {snapshot.intermarketPulse.vix?.isAvailable && (
-              <span>
-                <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">VIX:</span>{' '}
-                <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                  {snapshot.intermarketPulse.vix.price.toFixed(2)}
-                </span>{' '}
-                (
-                {snapshot.intermarketPulse.vix.changePercent >= 0 ? '+' : ''}
-                {snapshot.intermarketPulse.vix.changePercent.toFixed(2)}%)
-              </span>
-            )}
-            {snapshot.intermarketPulse.goldPositioning?.isAvailable && (
-              <span>
-                <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">GC=F 3D:</span>{' '}
-                <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                  {snapshot.intermarketPulse.goldPositioning.change3dPercent >= 0 ? '+' : ''}
-                  {snapshot.intermarketPulse.goldPositioning.change3dPercent.toFixed(2)}%
-                </span>
-              </span>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* SECTION 04 — FED EXPECTATIONS / CME FEDWATCH (DIRECT ON CANVAS) */}
-      <section
-        aria-label={tr('Ekspektasi Fed dan CME FedWatch', 'Fed Expectations & CME FedWatch')}
-        data-testid="macro-cme-fedwatch-card"
-        className="space-y-4 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
-      >
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <div className="space-y-0.5">
-            <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-              {tr('EKSPEKTASI FED · CME FEDWATCH (FOMC TARGET)', 'FED EXPECTATIONS · CME FEDWATCH (FOMC TARGET)')}
-            </h2>
-            <p className="text-sm sm:text-base font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-              {activeFedWatch.fomcMeetingDate}
-            </p>
-          </div>
-
-          <div className="text-right space-y-0.5">
-            <span
-              data-testid="macro-cme-fedwatch-source"
-              className="text-xs text-[#526071] dark:text-[#929BA9] block"
-            >
-              {activeFedWatch.isAvailable
-                ? activeFedWatch.sourceLabel || tr('Live FedWatch Sync', 'Live FedWatch Sync')
-                : tr('Data FedWatch belum tersedia', 'FedWatch data unavailable')}
-            </span>
-          </div>
-        </div>
-
-        {/* Implied Rate & Target Range Metadata */}
-        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-baseline gap-2">
-            <span className="text-[#526071] dark:text-[#929BA9]">
-              {tr('Implied Fed Funds Rate:', 'Implied Fed Funds Rate:')}
-            </span>
-            <span className="font-bold font-mono-numbers tabular-nums text-[#0F172A] dark:text-[#F2F4F7]">
-              {activeFedWatch.isAvailable && typeof activeFedWatch.impliedFedFundsRate === 'number'
-                ? `${activeFedWatch.impliedFedFundsRate.toFixed(2)}%`
-                : '—'}
-            </span>
-          </div>
-
-          {activeFedWatch.isAvailable && activeFedWatch.targetRateRange && (
-            <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-              {activeFedWatch.targetRateRange}
-            </span>
-          )}
-        </div>
-
-        {/* Unified Monochrome 3-Probability Comparison Row */}
-        <div className="grid grid-cols-3 divide-x divide-[#E4E4E7] dark:divide-[#20252D] py-3 border-y border-[#E4E4E7] dark:border-[#20252D] font-mono-numbers tabular-nums">
-          <div className="pr-3">
-            <span className="text-[11px] font-sans font-medium text-[#526071] dark:text-[#929BA9] block">
-              {tr('Rate Hike', 'Rate Hike')}
-            </span>
-            <span className="text-xl sm:text-2xl font-bold text-[#0F172A] dark:text-[#F2F4F7] mt-0.5 block">
-              {activeFedWatch.isAvailable && activeFedWatch.hikeProbability !== null
-                ? `${activeFedWatch.hikeProbability.toFixed(1)}%`
-                : '—'}
-            </span>
-          </div>
-
-          <div className="px-3">
-            <span className="text-[11px] font-sans font-medium text-[#526071] dark:text-[#929BA9] block">
-              {tr('Hold', 'Hold')}
-            </span>
-            <span className="text-xl sm:text-2xl font-bold text-[#0F172A] dark:text-[#F2F4F7] mt-0.5 block">
-              {activeFedWatch.isAvailable && activeFedWatch.holdProbability !== null
-                ? `${activeFedWatch.holdProbability.toFixed(1)}%`
-                : '—'}
-            </span>
-          </div>
-
-          <div className="pl-3">
-            <span className="text-[11px] font-sans font-medium text-[#526071] dark:text-[#929BA9] block">
-              {tr('Rate Cut', 'Rate Cut')}
-            </span>
-            <span className="text-xl sm:text-2xl font-bold text-[#0F172A] dark:text-[#F2F4F7] mt-0.5 block">
-              {activeFedWatch.isAvailable && activeFedWatch.cutProbability !== null
-                ? `${activeFedWatch.cutProbability.toFixed(1)}%`
-                : '—'}
-            </span>
-          </div>
-        </div>
-
-        <p className="text-xs sm:text-[13px] text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-          {activeFedWatch.isAvailable
-            ? isEn
-              ? activeFedWatch.summaryNoteEn
-              : activeFedWatch.summaryNoteId
-            : tr(
-                'Data FedWatch belum tersedia sementara; probabilitas menunggu sinkronisasi futures atau grounding berikutnya.',
-                'FedWatch data is temporarily unavailable; probabilities await next futures or grounding sync.'
-              )}
-        </p>
-      </section>
-
-      {/* SECTION 05 & 06 MERGED — TABBED EXECUTION PLAN & THESIS (DIRECT ON CANVAS) */}
-      <section
-        aria-label={tr('Rencana Eksekusi dan Tesis', 'Execution Plan & Thesis')}
-        data-testid="macro-tactic-thesis-tab-card"
-        className="space-y-4 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center p-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none">
-            <button
-              type="button"
-              data-testid="macro-tab-execution-plan"
-              onClick={() => setStrategyTab('EXECUTION')}
-              className={`min-h-[32px] px-3.5 py-1 rounded-full text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                strategyTab === 'EXECUTION'
-                  ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-              }`}
-            >
-              {tr('Rencana Eksekusi', 'Execution Plan')}
-            </button>
-            <button
-              type="button"
-              data-testid="macro-tab-thesis-pillars"
-              onClick={() => setStrategyTab('THESIS')}
-              className={`min-h-[32px] px-3.5 py-1 rounded-full text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                strategyTab === 'THESIS'
-                  ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                  : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-              }`}
-            >
-              {tr('Tesis & 3 Pilar', 'Thesis & 3 Pillars')}
-            </button>
-          </div>
-
-          <span className="text-[11px] font-medium text-[#526071] dark:text-[#929BA9]">
-            {activeMatrix.evaluationMode === 'FOMC_MEETING'
-              ? tr('3 Pilar FOMC Penuh', 'Full 3 FOMC Pillars')
-              : pillarBadgeLabel(primaryEv.pillar)}
-          </span>
-        </div>
-
-        {strategyTab === 'EXECUTION' ? (
-          <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
-            {conciseExecutionPoints.slice(0, 3).map((pt, idx) => (
-              <div key={idx} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                <span className="text-xs font-semibold flex items-center gap-1.5 text-[#526071] dark:text-[#929BA9]">
-                  {pt.tone === 'warning' && (
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#D97706] dark:text-[#F59E0B]" />
-                  )}
-                  <span className={pt.tone === 'warning' ? 'text-[#D97706] dark:text-[#F59E0B]' : ''}>
-                    {pt.title}
-                  </span>
-                </span>
-                <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                  {pt.body}
-                </p>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="space-y-3">
-            <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
-              {conciseThesisPoints.slice(0, 3).map((pt, idx) => (
-                <div key={idx} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                  <span className="text-xs font-semibold text-[#526071] dark:text-[#929BA9] block">
-                    {pt.title}
-                  </span>
-                  <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                    {pt.body}
-                  </p>
-                </div>
-              ))}
-            </div>
-
-            {displayedPreNewsFlow && (
-              <div className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D]">
-                <button
-                  type="button"
-                  data-testid="macro-prenews-flow-toggle"
-                  onClick={() => setShowPreNewsFlow((prev) => !prev)}
-                  className="h-8 inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/30 dark:hover:border-white/30 text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                >
-                  <span>
-                    {showPreNewsFlow
-                      ? tr('Sembunyikan Detail Alur Pra-Rilis', 'Hide Pre-News Flow Details')
-                      : tr('Lihat Detail Alur Pra-Rilis', 'View Pre-News Flow Details')}
-                  </span>
-                  {activeFrozenPreRelease && (
-                    <Lock className="w-3 h-3 text-[#526071] dark:text-[#929BA9]" />
-                  )}
-                  {showPreNewsFlow ? (
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5" />
-                  )}
-                </button>
-
-                {showPreNewsFlow && (
-                  <div
-                    data-testid="macro-prenews-flow-panel"
-                    className="mt-2 divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-t border-[#E4E4E7] dark:border-[#20252D] text-xs"
-                  >
-                    {isPreReleaseUnrecorded ? (
-                      <div className="py-2.5 text-[#526071] dark:text-[#929BA9] leading-relaxed">
-                        {tr(
-                          'Detail Alur Pra-Rilis tidak terekam karena aplikasi dibuka setelah waktu rilis lewat. Pilih news mendatang untuk pemantauan Alur Pra-Rilis secara real-time.',
-                          'Pre-News Flow details were not captured because the app was opened after release time. Select an upcoming release for real-time Pre-News Flow tracking.'
-                        )}
-                      </div>
-                    ) : (
-                      <>
-                        <div className="py-2.5 space-y-0.5">
-                          <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            {tr('Margin Konsensus', 'Consensus Margin')} · {displayedPreNewsFlow.consensusTightness}
-                          </span>
-                          <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                            {isEn ? displayedPreNewsFlow.consensusNoteEn : displayedPreNewsFlow.consensusNoteId}
-                          </p>
-                        </div>
-                        <div className="py-2.5 space-y-0.5">
-                          <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            {tr('Rantai Indikator Pendahulu', 'Leading Indicator Chain')} ·{' '}
-                            {displayedPreNewsFlow.leadingChain.direction}
-                          </span>
-                          <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                            {isEn
-                              ? displayedPreNewsFlow.leadingChain.summaryEn
-                              : displayedPreNewsFlow.leadingChain.summaryId}
-                          </p>
-                        </div>
-                        {displayedPreNewsFlow.marketSentiment && (
-                          <div className="py-2.5 space-y-0.5">
-                            <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                              {tr('Iklim Sentimen Pasar', 'Market Sentiment Regime')} ·{' '}
-                              {isEn
-                                ? displayedPreNewsFlow.marketSentiment.labelEn
-                                : displayedPreNewsFlow.marketSentiment.labelId}
-                            </span>
-                            <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                              {displayedPreNewsFlow.riskRegime
-                                ? isEn
-                                  ? displayedPreNewsFlow.riskRegime.regimeLabelEn
-                                  : displayedPreNewsFlow.riskRegime.regimeLabelId
-                                : displayedPreNewsFlow.marketSentiment.regime}
-                              {displayedPreNewsFlow.marketSentiment.stagflationDetected
-                                ? tr(
-                                    ' · Sinyal Stagflasi terdeteksi (Inflasi tinggi + Ekonomi melambat → Dukungan struktural Emas).',
-                                    ' · Stagflation regime detected (Hot inflation + Cooling growth → Structural Gold support).'
-                                  )
-                                : ''}
-                            </p>
-                          </div>
-                        )}
-                        {Array.isArray(displayedPreNewsFlow.previousRevisions) &&
-                          displayedPreNewsFlow.previousRevisions.length > 0 && (
-                            <div className="py-2.5 space-y-1">
-                              <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                                {tr('Revisi Data Sebelumnya', 'Prior Data Revisions')}
-                              </span>
-                              <ul className="space-y-0.5 text-[#526071] dark:text-[#929BA9]">
-                                {displayedPreNewsFlow.previousRevisions.slice(0, 3).map((rev, idx) => (
-                                  <li key={`${rev.title}-${idx}`}>
-                                    • {rev.title}: {rev.oldPrev} → {rev.newPrev}
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* SECTION 07 — KALENDER PRA-NEWS (MENDATANG) */}
-      <section
-        aria-label={tr('Kalender Pra-News USD', 'USD Pre-News Calendar')}
-        data-testid="macro-calendar-section"
-        className="space-y-4 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-              {tr('KALENDER PRA-NEWS USD (MENDATANG)', 'USD PRE-NEWS CALENDAR (UPCOMING)')}
-            </h2>
-            <p className="text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
-              {preNewsUpcomingEvents.length}{' '}
-              {tr('jadwal mendatang ditampilkan · arsip actual ada di tab Post-News', 'upcoming events shown · released actuals live in Post-News')}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div
-              data-testid="macro-calendar-view-switch"
-              className="inline-flex items-center p-0.5 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D]"
-            >
-              <button
-                type="button"
-                onClick={() => setCalendarViewMode('LIST')}
-                className={`h-7 px-3 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                  calendarViewMode === 'LIST'
-                    ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                }`}
-              >
-                {tr('Daftar', 'List')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setCalendarViewMode('TIMELINE')}
-                className={`h-7 px-3 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                  calendarViewMode === 'TIMELINE'
-                    ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                }`}
-              >
-                {tr('Timeline', 'Timeline')}
-              </button>
-            </div>
-
-            <div className="inline-flex items-center p-0.5 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D]">
-              <button
-                type="button"
-                onClick={() => setShowFullCalendar(false)}
-                className={`h-7 px-3 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                  !showFullCalendar
-                    ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                }`}
-              >
-                {tr('High-Impact', 'High-Impact')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowFullCalendar(true)}
-                className={`h-7 px-3 rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                  showFullCalendar
-                    ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                }`}
-              >
-                {tr('Semua', 'All')}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Compact Search & Quick Filter Chips */}
-        <div className="space-y-2">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-[#526071] dark:text-[#929BA9] absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={tr('Cari jadwal Pra-News USD (CPI, PPI, NFP, FOMC)...', 'Search upcoming USD release (CPI, PPI, NFP, FOMC)...')}
-              className="w-full h-9 pl-9 pr-4 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 focus:border-[#0F172A] dark:focus:border-white"
-            />
-          </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
-            {QUICK_SEARCH_FILTERS.map((tag) => {
-              const isSelected = (tag === 'ALL' && !searchQuery) || searchQuery.toUpperCase() === tag;
-              return (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => setSearchQuery(tag === 'ALL' ? '' : tag)}
-                  className={`h-7 px-3 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                    isSelected
-                      ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                      : 'bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                  }`}
-                >
-                  {tag === 'ALL' ? tr('Semua', 'All') : tag}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Clean Scannable Calendar Rows or Event Impact Timeline */}
-        {preNewsUpcomingEvents.length === 0 ? (
-          <div className="py-8 text-center space-y-2.5 border-t border-[#E4E4E7] dark:border-[#20252D]">
-            <p className="text-sm text-[#526071] dark:text-[#929BA9]">
-              {tr('Tidak ada jadwal Pra-News mendatang yang cocok dengan filter ini.', 'No upcoming Pre-News events match this filter.')}
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {(searchQuery || !showFullCalendar) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setShowFullCalendar(true);
-                  }}
-                  className="min-h-[36px] px-4 py-1.5 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors cursor-pointer"
-                >
-                  {tr('Tampilkan Semua Jadwal Mendatang', 'Show All Upcoming')}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setActiveNewsTab('POST_NEWS')}
-                className="min-h-[36px] px-4 py-1.5 rounded-full bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] text-xs font-semibold transition-opacity hover:opacity-90 cursor-pointer"
-              >
-                {tr('Lihat Arsip Actual di 2. Post-News →', 'View Actual Archive in 2. Post-News →')}
-              </button>
-            </div>
-          </div>
-        ) : calendarViewMode === 'TIMELINE' ? (
-          <div
-            data-testid="macro-event-impact-timeline"
-            className="relative border-t border-[#E4E4E7] dark:border-[#20252D] pt-4 space-y-5"
-          >
-            {preNewsTimelineClusters.map((grp, idx) => {
-              const grpTimeMs = new Date(grp.releaseDateIso).getTime();
-              const isPastGrp = Number.isFinite(grpTimeMs) && grpTimeMs <= nowMs;
-              const isTargetGrp = grp.events.some((e) => clusterEvents.some((c) => c.id === e.id));
-              const hasActualInGrp =
-                isPastGrp &&
-                grp.events.some((e) => Boolean(e.actual && e.actual.trim() && e.actual.trim() !== '-'));
-              const hasPrimaryInGrp = grp.events.some((e) => isPrimaryHighImpactEvent(e));
-
-              const nodeColorClass = isTargetGrp
-                ? 'bg-[#0F172A] dark:bg-white'
-                : hasActualInGrp
-                ? 'bg-[#526071] dark:bg-[#929BA9]'
-                : 'bg-[#D4D4D8] dark:bg-[#3A4250]';
-
-              return (
-                <div key={grp.groupId} className="relative pl-6">
-                  {idx < preNewsTimelineClusters.length - 1 && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute left-[3.5px] top-3 bottom-[-22px] w-px bg-[#E4E4E7] dark:bg-[#20252D]"
-                    />
-                  )}
-                  <span
-                    aria-hidden="true"
-                    className={`absolute left-0 top-1.5 w-2 h-2 rounded-sm ${nodeColorClass}`}
-                  />
-
-                  <div className="space-y-1.5 pb-3 border-b border-[#E4E4E7] dark:border-[#20252D]">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
-                          <span>{isEn ? grp.formattedScheduleEn : grp.formattedScheduleId}</span>
+                        </>
+                      )}
+                      {dualHorizon.isPricedIn && (
+                        <>
                           <span aria-hidden="true">·</span>
                           <span
-                            className={`font-sans font-semibold ${
-                              isPastGrp
-                                ? 'text-[#0F172A] dark:text-[#F2F4F7]'
-                                : 'text-[#E11D48] dark:text-[#E05260]'
-                            }`}
+                            data-testid="macro-priced-in-badge"
+                            className="font-mono-numbers tabular-nums text-[#D97706] dark:text-[#F59E0B]"
                           >
-                            {hasActualInGrp
-                              ? tr('Post-News', 'Post-News')
-                              : isPastGrp
-                              ? tr('Menunggu Actual', 'Pending Actual')
-                              : tr('Pre-News', 'Pre-News')}
+                            PRICED-IN 6H ({dualHorizon.move6hUsd >= 0 ? '+' : ''}${dualHorizon.move6hUsd.toFixed(1)})
                           </span>
-                          {isTargetGrp && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-sans font-semibold text-[#0F172A] dark:text-white">
-                                {tr('Target Aktif', 'Active Target')}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                        <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                          {grp.combinedTitle}
-                        </h3>
-                      </div>
-
-                      {hasPrimaryInGrp && !isTargetGrp && (
-                        <button
-                          type="button"
-                          onClick={() => handleSelectEventGroup(grp.primaryEvent.id)}
-                          className="min-h-[32px] px-3.5 py-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/40 dark:hover:border-white/40 text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                        >
-                          {tr('Analisis', 'Analyze')}
-                        </button>
+                        </>
+                      )}
+                      {dualHorizon.hasSpeechEvent && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span data-testid="macro-speech-event-badge">SPEECH / FOMC WINDOW</span>
+                        </>
                       )}
                     </div>
 
-                    <div className="space-y-1">
-                      {grp.events.map((ev) => {
-                        const evMs = new Date(ev.date).getTime();
-                        const isPastEv = isPastGrp || (Number.isFinite(evMs) && evMs <= nowMs);
-                        const hasAct =
-                          isPastEv && Boolean(ev.actual && ev.actual.trim() && ev.actual.trim() !== '-');
-                        const isRelWithAct = hasAct;
-                        const actColor = !isRelWithAct
-                          ? 'text-[#0F172A] dark:text-[#F2F4F7]'
-                          : ev.eventBiasForGold === 'BUY'
-                          ? 'text-[#059669] dark:text-[#00A878]'
-                          : ev.eventBiasForGold === 'SELL'
-                          ? 'text-[#E11D48] dark:text-[#E05260]'
-                          : 'text-[#0F172A] dark:text-[#F2F4F7]';
-                        const preEval =
-                          isRelWithAct && ev.forecastNum !== null && ev.previousNum !== null
-                            ? evaluateSingleEventForGold(ev.title, null, ev.forecastNum, ev.previousNum)
-                            : null;
-                        const flipped = Boolean(
-                          preEval &&
-                            preEval.bias !== 'MIXED' &&
-                            ev.eventBiasForGold !== 'MIXED' &&
-                            preEval.bias !== ev.eventBiasForGold
-                        );
-
-                        return (
-                          <div
-                            key={ev.id}
-                            className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-numbers tabular-nums"
-                          >
-                            <span className="font-sans text-[#526071] dark:text-[#929BA9]">
-                              {ev.title} · {pillarBadgeLabel(ev.pillar)}
-                            </span>
-                            <div className="flex flex-wrap items-center gap-2 text-[#0F172A] dark:text-[#F2F4F7]">
-                              <span>Prev {ev.previous || '—'}</span>
-                              <span>· Fcst {ev.forecast || '—'}</span>
-                              <span>
-                                · Act{' '}
-                                <span className={`font-bold ${actColor}`}>
-                                  {hasAct ? ev.actual : tr('Menunggu', 'Pending')}
-                                </span>
-                              </span>
-                              {flipped && (
-                                <span className="font-sans font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                                  · {tr('Surprise Reversal', 'Surprise Reversal')}
-                                </span>
-                              )}
-                              {(ev.isOfflineArchived || ev.actualSource === 'OFFLINE_ARCHIVE') && hasAct && (
-                                <span className="font-sans text-[#526071] dark:text-[#929BA9]">
-                                  · {tr('Arsip Offline', 'Offline Archive')}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowTargetSelector(true)}
+                      className="h-9 inline-flex items-center gap-1.5 px-3.5 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                    >
+                      <span>
+                        {tr('Ganti Target (14H)', 'Target Release (14D)')} · {allEventGroups.length}
+                      </span>
+                      <ChevronDown className="w-3.5 h-3.5 stroke-[2] text-[#526071] dark:text-[#929BA9]" />
+                    </button>
                   </div>
+
+                  {simultaneousCount > 1 ? (
+                    <div>
+                      <h2 className="sr-only">{activeClusterTitles}</h2>
+                      <div
+                        data-testid="macro-cluster-events-strip"
+                        className={`grid grid-cols-1 divide-y divide-[#E4E4E7] dark:divide-[#20252D] ${
+                          simultaneousCount === 2
+                            ? 'md:grid-cols-2 md:divide-y-0 md:divide-x'
+                            : simultaneousCount === 3
+                            ? 'md:grid-cols-3 md:divide-y-0 md:divide-x'
+                            : 'lg:grid-cols-4 lg:divide-y-0 lg:divide-x'
+                        }`}
+                      >
+                        {clusterEvents.map((ev, idx) => {
+                          const hasEvAct =
+                            isSelectedPrimaryReleased &&
+                            Boolean(ev.actual && ev.actual.trim() && ev.actual.trim() !== '-');
+                          const biasText =
+                            ev.eventBiasForGold === 'BUY'
+                              ? 'Pro BUY'
+                              : ev.eventBiasForGold === 'SELL'
+                              ? 'Pro SELL'
+                              : tr('Netral', 'Neutral');
+                          const biasClass =
+                            ev.eventBiasForGold === 'BUY'
+                              ? 'text-[#059669] dark:text-[#00A878]'
+                              : ev.eventBiasForGold === 'SELL'
+                              ? 'text-[#E11D48] dark:text-[#E05260]'
+                              : 'text-[#526071] dark:text-[#929BA9]';
+                          const colPaddingClass =
+                            simultaneousCount >= 4
+                              ? 'py-2.5 first:pt-0 last:pb-0 lg:py-0.5 lg:px-4 lg:first:pl-0 lg:last:pr-0'
+                              : 'py-2.5 first:pt-0 last:pb-0 md:py-0.5 md:px-4 md:first:pl-0 md:last:pr-0';
+
+                          return (
+                            <div
+                              key={ev.id || `${ev.title}-${idx}`}
+                              className={`${colPaddingClass} flex flex-col justify-between gap-1 min-w-0`}
+                            >
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="text-sm sm:text-[15px] font-bold text-[#0F172A] dark:text-[#F2F4F7] leading-snug">
+                                  {ev.title}
+                                </span>
+                                <span
+                                  className={`text-[11px] font-semibold font-mono-numbers tabular-nums whitespace-nowrap shrink-0 ${biasClass}`}
+                                >
+                                  {biasText}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+                                <span className="font-sans truncate">
+                                  {pillarBadgeLabel(ev.pillar)}
+                                </span>
+                                <span className="whitespace-nowrap shrink-0">
+                                  {hasEvAct ? (
+                                    <>
+                                      Act{' '}
+                                      <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                        {ev.actual}
+                                      </strong>
+                                      {' · Fcst '}
+                                      <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                        {ev.forecast || '—'}
+                                      </strong>
+                                    </>
+                                  ) : (
+                                    <>
+                                      Fcst{' '}
+                                      <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                        {ev.forecast || '—'}
+                                      </strong>
+                                      {' · Prev '}
+                                      <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                        {ev.previous || '—'}
+                                      </strong>
+                                    </>
+                                  )}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
+                      <h2 className="text-base sm:text-lg font-bold text-[#0F172A] dark:text-[#F2F4F7] leading-snug">
+                        {primaryEv.title}
+                      </h2>
+                      <p className="text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums shrink-0">
+                        <span className="font-sans">{pillarBadgeLabel(primaryEv.pillar)}</span>
+                        {' · Fcst '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {preSys?.forecast || primaryEv.forecast || '—'}
+                        </strong>
+                        {' · Prev '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {preSys?.previous || primaryEv.previous || '—'}
+                        </strong>
+                      </p>
+                    </div>
+                  )}
                 </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-t border-[#E4E4E7] dark:border-[#20252D]">
-            {preNewsUpcomingEvents.map((ev) => {
-              const isPrimaryItem = isPrimaryHighImpactEvent(ev);
-              const isActiveTarget = clusterEvents.some((c) => c.id === ev.id);
-              const evTimeMs = new Date(ev.date).getTime();
-              const isPastItem = Number.isFinite(evTimeMs) && evTimeMs <= nowMs;
-              const hasActualItem =
-                isPastItem && Boolean(ev.actual && ev.actual.trim() && ev.actual.trim() !== '-');
-              const isReleasedWithActual = hasActualItem;
 
-              // UNIFIED GOLD-CENTRIC COLOR RULES FOR ACTUAL & INTERPRETATION:
-              // - Before release: Neutral dark/light text
-              // - After release Bullish Gold / Bad for USD (eventBiasForGold === 'BUY'): Emerald Green
-              // - After release Bearish Gold / Good for USD (eventBiasForGold === 'SELL'): Rose Red
-              // - After release Neutral / no conclusion (eventBiasForGold === 'MIXED'): Neutral text
-              const actualTextColorClass = !isReleasedWithActual
-                ? 'text-[#0F172A] dark:text-[#F2F4F7]'
-                : ev.eventBiasForGold === 'BUY'
-                ? 'text-[#059669] dark:text-[#00A878]'
-                : ev.eventBiasForGold === 'SELL'
-                ? 'text-[#E11D48] dark:text-[#E05260]'
-                : 'text-[#0F172A] dark:text-[#F2F4F7]';
-
-              const interpretationColorClass =
-                ev.eventBiasForGold === 'BUY'
-                  ? 'text-[#059669] dark:text-[#00A878]'
-                  : ev.eventBiasForGold === 'SELL'
-                  ? 'text-[#E11D48] dark:text-[#E05260]'
-                  : 'text-[#526071] dark:text-[#929BA9]';
-
-              const usdInterpretationLabel = !isReleasedWithActual
-                ? ev.eventBiasForGold === 'SELL'
-                  ? tr('Pre-News: SELL XAU/USD (Pro USD)', 'Pre-News: SELL XAU/USD (Pro USD)')
-                  : ev.eventBiasForGold === 'BUY'
-                  ? tr('Pre-News: BUY XAU/USD (Lemah USD)', 'Pre-News: BUY XAU/USD (Weak USD)')
-                  : tr('Pre-News: Netral', 'Pre-News: Neutral')
-                : ev.eventBiasForGold === 'SELL'
-                ? tr('SELL XAU/USD · Good for USD', 'SELL XAU/USD · Good for USD')
-                : ev.eventBiasForGold === 'BUY'
-                ? tr('BUY XAU/USD · Bad for USD', 'BUY XAU/USD · Bad for USD')
-                : tr('MIXED XAU/USD · Netral', 'MIXED XAU/USD · Neutral');
-
-              const preNewsEval =
-                isReleasedWithActual && ev.forecastNum !== null && ev.previousNum !== null
-                  ? evaluateSingleEventForGold(ev.title, null, ev.forecastNum, ev.previousNum)
-                  : null;
-              const isFlipped = Boolean(
-                preNewsEval &&
-                  preNewsEval.bias !== 'MIXED' &&
-                  ev.eventBiasForGold !== 'MIXED' &&
-                  preNewsEval.bias !== ev.eventBiasForGold
-              );
-              const isExpanded = Boolean(expandedCalendarEventIds[ev.id]);
-
-              return (
-                <div
-                  key={ev.id}
-                  className="py-4 space-y-3 lg:space-y-0 lg:grid lg:grid-cols-12 lg:gap-x-6 lg:gap-y-2.5 lg:items-start"
-                >
-                  <div className="flex items-start justify-between gap-3 lg:col-span-7 min-w-0">
-                    <div className="min-w-0 space-y-1 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
-                        <span>{formatTimestampWib(ev.date, isEn ? 'en' : 'id')}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-sans">{pillarBadgeLabel(ev.pillar)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-sans">{ev.impact}</span>
-                        <span aria-hidden="true">·</span>
+                {/* Unambiguous Action Cue for High-Stress Pre-Release Focus */}
+                {(() => {
+                  const isHighStressZone =
+                    !isPreOff &&
+                    (releaseTimerPhase === 'PHASE_2_SPIKE_ZONE' ||
+                      releaseTimerPhase === 'PHASE_3_SWEEP' ||
+                      lockInfo.isLockedT5M);
+                  const cueToneClass = isPreOff
+                    ? 'border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13]'
+                    : isHighStressZone
+                    ? 'border-[#D97706]/45 dark:border-[#F59E0B]/45 bg-[#FFFBEB]/60 dark:bg-[#1F160A]/50'
+                    : 'border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13]';
+                  const cueLabel = isPreOff
+                    ? tr('AKSI SEKARANG · CEK TAB 2. POST-NEWS', 'CURRENT ACTION · OPEN 2. POST-NEWS')
+                    : releaseTimerPhase === 'PHASE_3_SWEEP'
+                    ? tr('AKSI SEKARANG · TUNGGU SWEEP 0–3 MENIT SELESAI', 'CURRENT ACTION · WAIT FOR 0–3M SWEEP TO FINISH')
+                    : isHighStressZone
+                    ? tr('AKSI SEKARANG · TAHAN ENTRY (JANGAN KLIK DI 00:00)', 'CURRENT ACTION · HOLD ENTRY (NO 00:00 CLICK)')
+                    : preDomBias === 'MIXED'
+                    ? tr('AKSI SEKARANG · SIAGA DUA ARAH (TUNGGU ANGKA ACTUAL)', 'CURRENT ACTION · WAIT FOR ACTUAL RELEASE')
+                    : tr(`AKSI SEKARANG · SIAPKAN ${preDomBias} PASCA-SPIKE`, `CURRENT ACTION · PREPARE POST-SPIKE ${preDomBias}`);
+                  const cueText = isPreOff
+                    ? tr(
+                        'Target ini sudah melewati jam rilis sehingga bias Pra-News dikunci sebagai arsip pembanding. Pindahkan fokus ke tab 2. Post-News untuk membaca hasil Actual.',
+                        'This release has passed, so Pre-News remains locked as a baseline. Switch to 2. Post-News to verify Actual impact.'
+                      )
+                    : isHighStressZone
+                    ? tr(
+                        `Anda sedang berada di jendela rilis kritis (${releaseTimerPhase === 'PHASE_3_SWEEP' ? '0–3 menit pasca-rilis' : 'mendekati detik 00:00'}). Hindari klik instan saat spread melebar; tunggu ekor likuiditas pertama terbentuk lalu konfirmasi struktur M1/M5.`,
+                        `You are inside the critical release window (${releaseTimerPhase === 'PHASE_3_SWEEP' ? '0–3m post-release' : 'approaching 00:00'}). Avoid instant clicks while spreads widen; wait for the initial liquidity wick and confirm M1/M5 structure.`
+                      )
+                    : preDomBias === 'MIXED'
+                    ? tr(
+                        'Sinyal sebelum rilis terbagi antara data kalender dan kondisi pasar berjalan. Jangan memaksakan posisi dini — tunggu angka Actual rilis dan lihat konfirmasi arah di tab Post-News.',
+                        'Pre-release signals are split between scheduled consensus and prevailing market drivers. Avoid forcing an early position — wait for the Actual print and confirmation.'
+                      )
+                    : tr(
+                        `Kecenderungan pra-rilis mengarah ke ${preDomBias} (${preDomProb}%), namun tetap terapkan disiplin Anti-Sweep: biarkan volatilitas awal detik ke-0 menyapu likuiditas sebelum entry mengikuti struktur.`,
+                        `Pre-release bias favors ${preDomBias} (${preDomProb}%), but keep Anti-Sweep discipline: allow initial release volatility to clear nearby liquidity before entering on structure confirmation.`
+                      );
+                  return (
+                    <div
+                      data-testid="macro-pre-news-action-cue"
+                      className={`rounded-lg border px-4 py-3 space-y-1 ${cueToneClass}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span
-                          className={`font-sans font-semibold ${
-                            isPastItem
+                          className={`text-[11px] font-bold uppercase tracking-[0.07em] ${
+                            isHighStressZone
+                              ? 'text-[#B45309] dark:text-[#F59E0B]'
+                              : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                          }`}
+                        >
+                          {cueLabel}
+                        </span>
+                        {!isPreOff && preDomBias !== 'MIXED' && (
+                          <span className={`text-[11px] font-bold font-mono-numbers tabular-nums ${preDomColorClass}`}>
+                            {preDomBias} {preDomProb}%
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                        {cueText}
+                      </p>
+                    </div>
+                  );
+                })()}
+
+                {/* Hero Body: 2-Column Decision Split (Left: Bias & Drivers, Right: Countdown & Verdict) */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  {/* Left: Dominant Bias + Bar + Key Drivers + Anti-Sweep */}
+                  <div className="lg:col-span-7 space-y-4">
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-baseline gap-2.5">
+                        <span
+                          data-testid="macro-pre-news-dominant-bias"
+                          className={`text-3xl sm:text-4xl font-bold tracking-tight font-mono-numbers tabular-nums ${preDomColorClass}`}
+                        >
+                          {preDomBias} {preDomProb}%
+                        </span>
+
+                        {!isPreOff && activeMatrix.dynamicPivotTriggered && (
+                          <span
+                            className={`text-xs font-bold uppercase tracking-wider ${
+                              preDomBias === 'BUY'
+                                ? 'text-[#059669] dark:text-[#00A878]'
+                                : 'text-[#E11D48] dark:text-[#E05260]'
+                            }`}
+                          >
+                            · {tr('PINDAH HALUAN', 'PIVOT OVERRIDE')}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5 max-w-lg">
+                        <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#F4F4F5] dark:bg-[#161A22]">
+                          <div
+                            style={{ width: `${preBuyProb}%` }}
+                            className="bg-[#059669] dark:bg-[#00A878] transition-all duration-200"
+                          />
+                          <div
+                            style={{ width: `${preMixProb}%` }}
+                            className="bg-[#D4D4D8] dark:bg-[#3A4250] transition-all duration-200"
+                          />
+                          <div
+                            style={{ width: `${preSellProb}%` }}
+                            className="bg-[#E11D48] dark:bg-[#E05260] transition-all duration-200"
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between text-[11px] font-mono-numbers tabular-nums">
+                          <span className="font-semibold text-[#059669] dark:text-[#00A878]">
+                            BUY {preBuyProb}%
+                          </span>
+                          <span className="font-medium text-[#526071] dark:text-[#929BA9]">
+                            MIXED {preMixProb}%
+                          </span>
+                          <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
+                            SELL {preSellProb}%
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div
+                      data-testid="macro-bias-expectation-microcopy"
+                      className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] p-3.5 space-y-2"
+                    >
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9] block">
+                        {tr(`Alasan Utama (${preDomBias})`, `Key Drivers (${preDomBias})`)}
+                      </span>
+                      {(() => {
+                        const cBuy = clusterEvents.filter((e) => e.eventBiasForGold === 'BUY').length;
+                        const cSell = clusterEvents.filter((e) => e.eventBiasForGold === 'SELL').length;
+                        const cMix = clusterEvents.filter((e) => e.eventBiasForGold === 'MIXED').length;
+                        if (cBuy === 0 && cSell === 0) return null;
+                        const calendarLean =
+                          cBuy > cSell ? 'BUY' : cSell > cBuy ? 'SELL' : 'MIXED';
+                        const isDivergent =
+                          calendarLean !== 'MIXED' &&
+                          preDomBias !== 'MIXED' &&
+                          calendarLean !== preDomBias;
+                        return (
+                          <p className="text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                            {tr('Konsensus Data Rilis', 'Release Data Consensus')}:{' '}
+                            <strong className="font-sans font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                              {cBuy}B / {cSell}S{cMix > 0 ? ` / ${cMix}N` : ''} ({calendarLean === 'BUY' ? 'Pro BUY' : calendarLean === 'SELL' ? 'Pro SELL' : 'Mixed'})
+                            </strong>
+                            {isDivergent
+                              ? ` · ${tr(
+                                  'Bias Sesi ikut memperhitungkan posisi DXY, US Yield, Indikator Pendahulu, dan sikap Fed',
+                                  'Session Bias also weighs DXY, US Yields, Leading Chain, and Fed stance'
+                                )}`
+                              : ` · ${tr('Searah dengan Bias Sesi', 'Aligned with Session Bias')}`}
+                          </p>
+                        );
+                      })()}
+                      {preReasonsList.length > 0 ? (
+                        <ul className="space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                          {preReasonsList.map((reason, idx) => (
+                            <li key={idx} className="flex items-start gap-2">
+                              <span
+                                className="font-mono-numbers tabular-nums text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0 pt-0.5"
+                                aria-hidden="true"
+                              >
+                                {idx + 1}.
+                              </span>
+                              <span className="flex-1 text-editorial-justify">{reason}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                          {tr(
+                            'Probabilitas Pra-News dihitung dari konsensus Forecast vs Previous & konteks lintas aset sebelum rilis.',
+                            'Pre-News probabilities derive from Forecast vs Previous consensus & pre-release cross-asset context.'
+                          )}
+                        </p>
+                      )}
+                    </div>
+
+                    {!isPreOff && antiSweepReasons.length > 0 ? (
+                      <div
+                        data-testid="macro-anti-sweep-alert"
+                        className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#D97706]/35 dark:border-[#F59E0B]/35 px-3.5 py-2.5 space-y-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setShowAntiSweepDetails((prev) => !prev)}
+                          className="w-full flex items-center justify-between gap-2 text-left text-xs font-semibold text-[#B45309] dark:text-[#F59E0B] cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2 min-w-0">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              {tr(
+                                `Protokol Anti-Sweep: Tahan Instant ${antiSweepVerb} di Detik ke-0 (${antiSweepReasons.length})`,
+                                `Anti-Sweep Protocol: Hold Instant ${antiSweepVerb} at T-0 (${antiSweepReasons.length})`
+                              )}
+                            </span>
+                          </span>
+                          {showAntiSweepDetails ? (
+                            <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                        </button>
+
+                        {!showAntiSweepDetails && (
+                          <p className="pt-1.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                            {antiSweepReasons[0]}
+                          </p>
+                        )}
+
+                        {showAntiSweepDetails && (
+                          <ul className="pt-2 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                            {antiSweepReasons.map((reason, idx) => (
+                              <li key={idx} className="flex items-start gap-2">
+                                <span
+                                  className="font-mono-numbers tabular-nums text-[11px] font-semibold shrink-0 text-[#D97706] dark:text-[#F59E0B] pt-0.5"
+                                  aria-hidden="true"
+                                >
+                                  {idx + 1}.
+                                </span>
+                                <span className="flex-1 text-editorial-justify">{reason}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : (
+                      !isPreOff &&
+                      activeMatrix.preNewsFlow &&
+                      (activeMatrix.preNewsFlow.fomcBlackoutActive ||
+                        activeMatrix.preNewsFlow.consensusTightness === 'TIGHT' ||
+                        (activeMatrix.preNewsFlow.goldPositioning?.isAvailable &&
+                          activeMatrix.preNewsFlow.goldPositioning.state !== 'NEUTRAL')) && (
+                        <p
+                          data-testid="macro-prenews-meta-line"
+                          className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify"
+                        >
+                          {[
+                            activeMatrix.preNewsFlow.fomcBlackoutActive
+                              ? tr('FOMC Blackout Aktif', 'FOMC Blackout Active')
+                              : null,
+                            activeMatrix.preNewsFlow.consensusTightness === 'TIGHT'
+                              ? tr('Konsensus Ketat (Rawan Whipsaw)', 'Tight Consensus (Whipsaw Risk)')
+                              : null,
+                            activeMatrix.preNewsFlow.goldPositioning?.isAvailable &&
+                            activeMatrix.preNewsFlow.goldPositioning.state === 'CROWDED_HIGH'
+                              ? `GC=F 3D Crowded Long (+${activeMatrix.preNewsFlow.goldPositioning.change3dPercent.toFixed(2)}%)`
+                              : activeMatrix.preNewsFlow.goldPositioning?.isAvailable &&
+                                activeMatrix.preNewsFlow.goldPositioning.state === 'OVERSOLD_LOW'
+                              ? `GC=F 3D Oversold (${activeMatrix.preNewsFlow.goldPositioning.change3dPercent.toFixed(2)}%)`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
+                      )
+                    )}
+                  </div>
+
+                  {/* Right: Release Phase Countdown + Concise Dual-Horizon Verdict */}
+                  <div className="lg:col-span-5 pt-4 lg:pt-0 border-t lg:border-t-0 lg:border-l border-[#E4E4E7] dark:border-[#20252D] lg:pl-6 flex flex-col justify-between gap-4">
+                    <div data-testid="macro-release-phase-timer" className="space-y-1.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.06em] block text-[#526071] dark:text-[#929BA9]">
+                        {releaseTimerPhase === 'PHASE_2_SPIKE_ZONE'
+                          ? tr('ZONA RAWAN SPIKE · TAHAN ENTRY', 'SPIKE RISK ZONE · HOLD ENTRY')
+                          : releaseTimerPhase === 'PHASE_3_SWEEP'
+                          ? tr('FASE LIQUIDITY SWEEP (0–3 MENIT)', 'LIQUIDITY SWEEP PHASE (0–3 MIN)')
+                          : releaseTimerPhase === 'PHASE_4_CONFIRM'
+                          ? tr('FASE KONFIRMASI PASCA-SPIKE', 'POST-SPIKE CONFIRMATION')
+                          : tr('HITUNG MUNDUR RILIS', 'RELEASE COUNTDOWN')}
+                      </span>
+
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span
+                          className={`text-2xl sm:text-3xl font-bold font-mono-numbers tabular-nums ${
+                            isSelectedPrimaryReleased
                               ? 'text-[#0F172A] dark:text-[#F2F4F7]'
                               : 'text-[#E11D48] dark:text-[#E05260]'
                           }`}
                         >
-                          {isPastItem ? tr('Sudah Rilis', 'Released') : tr('Pre-News', 'Pre-News')}
+                          {releaseTimerDisplayValue}
                         </span>
-                        {isActiveTarget && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-sans font-semibold text-[#0F172A] dark:text-white">
-                              {tr('Target Aktif', 'Active Target')}
-                            </span>
-                          </>
-                        )}
-                        {(ev.isOfflineArchived || ev.actualSource === 'OFFLINE_ARCHIVE') && hasActualItem && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-sans text-[#526071] dark:text-[#929BA9]">
-                              {tr('Arsip Offline', 'Offline Archive')}
-                            </span>
-                          </>
+                        {lockInfo.isLockedT5M && !isSelectedPrimaryReleased && (
+                          <span className="text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                            {tr('T-5M Lock', 'T-5M Lock')}
+                          </span>
                         )}
                       </div>
 
-                      <h3 className="text-sm sm:text-[15px] font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                        {ev.title}
-                      </h3>
+                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                        {releaseTimerPhase === 'PHASE_2_SPIKE_ZONE'
+                          ? tr(
+                              'Hindari pending order terlalu dekat harga berjalan karena spread melebar menjelang rilis.',
+                              'Avoid close pending orders as spreads widen ahead of release.'
+                            )
+                          : releaseTimerPhase === 'PHASE_3_SWEEP'
+                          ? tr(
+                              'Tunggu spike selesai menyapu likuiditas high/low awal sebelum mengambil keputusan entry.',
+                              'Wait for the initial spike sweep to complete before executing.'
+                            )
+                          : releaseTimerPhase === 'PHASE_4_CONFIRM'
+                          ? activeMatrix.dominantBias === 'SELL'
+                            ? tr('Validasi struktur Lower High di bawah puncak spike sebelum SELL.', 'Validate Lower High structure below spike peak before SELL.')
+                            : activeMatrix.dominantBias === 'BUY'
+                            ? tr('Validasi struktur Higher Low di atas dasar spike sebelum BUY.', 'Validate Higher Low structure above spike low before BUY.')
+                            : tr('Validasi struktur M1/M5 setelah ekor spike selesai terbentuk.', 'Validate M1/M5 structure after spike wick completes.')
+                          : tr('Pantau spread dan area likuiditas sebelum memasuki jendela T-5M.', 'Monitor spreads and liquidity pools ahead of the T-5M window.')}
+                      </p>
                     </div>
 
-                    {isPrimaryItem && !isActiveTarget && (
-                      <button
-                        type="button"
-                        onClick={() => handleSelectEventGroup(ev.id)}
-                        className="min-h-[32px] px-3.5 py-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/40 dark:hover:border-white/40 text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                      >
-                        {tr('Analisis', 'Analyze')}
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Aligned 3-Column Numbers: Previous = White, Forecast = White, Actual = White pre-release / USD semantic post-release */}
-                  <div className="grid grid-cols-3 gap-3 py-1 lg:py-0 lg:col-span-5 lg:col-start-8 lg:row-start-1 lg:row-span-2 lg:self-center lg:pl-6 lg:border-l lg:border-[#E4E4E7] lg:dark:border-[#20252D] font-mono-numbers tabular-nums">
-                    <div>
-                      <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">
-                        Previous
-                      </span>
-                      <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                        {ev.previous || '—'}
-                      </span>
-                      {ev.previousRevisedFrom && (
-                        <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block mt-0.5">
-                          {tr(`Rev. dari ${ev.previousRevisedFrom}`, `Rev. from ${ev.previousRevisedFrom}`)}
+                    {/* Concise Dual-Horizon Summary */}
+                    <div
+                      data-testid="macro-dual-horizon-box"
+                      className="pt-3 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#526071] dark:text-[#929BA9]">
+                          {tr('2 HORIZON EKSEKUSI', 'DUAL-HORIZON VERDICT')}
                         </span>
+                        {!isSelectedPrimaryReleased ? (
+                          <span
+                            data-testid="macro-prerelease-live-badge"
+                            className="text-[10px] font-semibold uppercase tracking-wider text-[#059669] dark:text-[#00A878]"
+                          >
+                            {lockInfo.isLockedT5M ? 'T-5M LOCK' : 'REAL-TIME'}
+                          </span>
+                        ) : activeFrozenPreRelease ? (
+                          <span
+                            data-testid="macro-prerelease-frozen-badge"
+                            className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider font-mono-numbers tabular-nums text-[#0F172A] dark:text-[#F2F4F7]"
+                          >
+                            <Lock className="w-2.5 h-2.5" />
+                            <span>
+                              {tr('DIKUNCI', 'FROZEN')} · {formatLiveUpdateClockWib(activeFrozenPreRelease.capturedAtIso)}
+                            </span>
+                          </span>
+                        ) : isCheckingRemotePreRelease ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#526071] dark:text-[#929BA9]">
+                            <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                            <span>{tr('MEMERIKSA...', 'CHECKING...')}</span>
+                          </span>
+                        ) : (
+                          <span
+                            data-testid="macro-prerelease-unrecorded-badge"
+                            className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[#B45309] dark:text-[#F59E0B]"
+                          >
+                            <Lock className="w-2.5 h-2.5" />
+                            <span>{tr('TIDAK TEREKAM', 'UNRECORDED')}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      {manualAmdOverride !== 'AUTO' && manualAmdOptionMeta ? (
+                        <span
+                          data-testid="macro-synced-amd-override-badge"
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7]"
+                        >
+                          <Lock className="w-3 h-3" />
+                          <span>
+                            AMD Manual: {isEn ? manualAmdOptionMeta.labelEn : manualAmdOptionMeta.labelId}
+                          </span>
+                        </span>
+                      ) : hasConfluenceCandles && amdState ? (
+                        <span
+                          data-testid="macro-auto-amd-status-badge"
+                          className="text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] block"
+                        >
+                          AMD: {amdState.phase} · {amdState.gatekeeperStatus}
+                        </span>
+                      ) : null}
+
+                      {isPreReleaseUnrecorded ? (
+                        <p
+                          data-testid="macro-prerelease-unrecorded-notice"
+                          className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify"
+                        >
+                          {tr(
+                            'Catatan Pra-Rilis tidak terekam sebelum jam rilis. Gunakan tab Post-News untuk evaluasi Actual atau pilih jadwal mendatang.',
+                            'Pre-Release notes were not captured prior to release. Use Post-News for Actual evaluation or pick an upcoming release.'
+                          )}
+                        </p>
+                      ) : (
+                        <div className="space-y-3 text-xs">
+                          <div
+                            data-testid="macro-initial-catalyst-card"
+                            className="space-y-1"
+                          >
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                {tr('Katalis Awal', 'Initial Push')}{' '}
+                                <span className="font-normal text-[11px] text-[#526071] dark:text-[#929BA9]">
+                                  ({tr('0–15 Menit', '0–15 Min')})
+                                </span>
+                              </span>
+                              <span
+                                className={`font-bold font-mono-numbers shrink-0 ${
+                                  dualHorizon.initialCatalystBias === 'BUY'
+                                    ? 'text-[#059669] dark:text-[#00A878]'
+                                    : dualHorizon.initialCatalystBias === 'SELL'
+                                    ? 'text-[#E11D48] dark:text-[#E05260]'
+                                    : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                                }`}
+                              >
+                                {isEn ? dualHorizon.initialCatalystLabelEn : dualHorizon.initialCatalystLabelId}
+                              </span>
+                            </div>
+                            <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                              {isEn ? dualHorizon.initialCatalystReasonEn : dualHorizon.initialCatalystReasonId}
+                            </p>
+                          </div>
+
+                          <div
+                            data-testid="macro-session-bias-card"
+                            className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1"
+                          >
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                {tr('Bias Utama Sesi', 'Session Bias')}{' '}
+                                <span className="font-normal text-[11px] text-[#526071] dark:text-[#929BA9]">
+                                  ({tr('Setelah 15+ Menit', '15+ Min Trend')})
+                                </span>
+                              </span>
+                              <span
+                                className={`font-bold font-mono-numbers shrink-0 ${
+                                  dualHorizon.sessionPrimaryBias === 'BUY'
+                                    ? 'text-[#059669] dark:text-[#00A878]'
+                                    : dualHorizon.sessionPrimaryBias === 'SELL'
+                                    ? 'text-[#E11D48] dark:text-[#E05260]'
+                                    : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                                }`}
+                              >
+                                {dualHorizon.sessionPrimaryBias} {dualHorizon.sessionPrimaryProbability}%
+                              </span>
+                            </div>
+                            <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                              {isEn ? dualHorizon.sessionPrimaryReasonEn : dualHorizon.sessionPrimaryReasonId}
+                            </p>
+                          </div>
+                        </div>
                       )}
                     </div>
-
-                    <div>
-                      <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">
-                        Forecast
-                      </span>
-                      <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                        {ev.forecast || '—'}
-                      </span>
-                    </div>
-
-                    <div>
-                      <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">
-                        Actual
-                      </span>
-                      <span
-                        data-testid={`calendar-actual-${ev.id}`}
-                        className={`text-sm font-bold ${actualTextColorClass}`}
-                      >
-                        {hasActualItem ? ev.actual : tr('Menunggu', 'Pending')}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Fundamental Interpretation & Pre-News -> Post-News Comparison */}
-                  <div className="space-y-1 lg:col-span-7 lg:col-start-1 min-w-0">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className={`font-semibold ${interpretationColorClass}`}>
-                          {usdInterpretationLabel}
-                        </span>
-                        {preNewsEval && (
-                          <span className="font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                            · {`Pre ${preNewsEval.bias} → Post ${ev.eventBiasForGold}`}
-                          </span>
-                        )}
-                        {isFlipped && (
-                          <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            · {tr('Surprise Reversal', 'Surprise Reversal')}
-                          </span>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => toggleExpandedEvent(ev.id)}
-                        className="h-7 inline-flex items-center gap-1 px-3 py-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/30 dark:hover:border-white/30 text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                      >
-                        <span>
-                          {isExpanded ? tr('Tutup Detail', 'Hide Note') : tr('Interpretasi', 'Interpretation')}
-                        </span>
-                        {isExpanded ? (
-                          <ChevronUp className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    </div>
-
-                    {isExpanded && (
-                      <p className="text-xs sm:text-[13px] text-[#526071] dark:text-[#929BA9] leading-relaxed pt-1 text-editorial-justify">
-                        {isEn ? ev.biasReasonEn : ev.biasReasonId}
-                      </p>
-                    )}
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+              </div>
+            </section>
+
+            {/* LAYER 2: MARKET VERIFICATION STRIP (INTERMARKET 4-ASSET + CME FEDWATCH) */}
+            <section
+              aria-label={tr('Verifikasi Lintas Pasar dan CME FedWatch', 'Cross-Asset Verification & CME FedWatch')}
+              className="grid grid-cols-1 lg:grid-cols-12 gap-5"
+            >
+              {/* Left (7 cols): Intermarket 4-Asset Strip */}
+              <div className="lg:col-span-7 min-w-0 overflow-hidden rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-4 sm:p-5 flex flex-col justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-bold uppercase tracking-[0.08em] text-[#0F172A] dark:text-[#F2F4F7]">
+                    {tr('Intermarket Pulse', 'Intermarket Pulse')}
+                  </h2>
+                  <span className="text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] shrink-0">
+                    {tr('Live', 'Live')} ·{' '}
+                    {formatLiveUpdateClockWib(
+                      lastIntermarketSyncIso || snapshot.intermarketPulse.dxy?.updatedAt || snapshot.analyzedAt
+                    )}
+                  </span>
+                </div>
+
+                <div
+                  data-testid="macro-intermarket-grid"
+                  className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4 gap-px bg-[#E4E4E7] dark:bg-[#20252D] border border-[#E4E4E7] dark:border-[#20252D] rounded-lg overflow-hidden"
+                >
+                  {intermarketList.map((asset) => {
+                    const displayLabel =
+                      asset.symbol === 'US02Y'
+                        ? 'US02Y'
+                        : asset.symbol === 'US10Y'
+                        ? 'US10Y'
+                        : asset.symbol === 'USOIL'
+                        ? 'US Oil'
+                        : 'DXY';
+                    const isAssetAvailable = asset.isAvailable !== false && asset.price > 0;
+                    const formattedPrice = !isAssetAvailable
+                      ? '—'
+                      : asset.symbol === 'US02Y' || asset.symbol === 'US10Y'
+                      ? `${asset.price.toFixed(3)}%`
+                      : asset.symbol === 'USOIL'
+                      ? `$${asset.price.toFixed(2)}`
+                      : asset.price.toFixed(3);
+                    const isUp = isAssetAvailable && asset.changePercent > 0;
+                    const isDown = isAssetAvailable && asset.changePercent < 0;
+
+                    return (
+                      <button
+                        key={asset.symbol}
+                        type="button"
+                        data-testid={`intermarket-card-${asset.symbol.toLowerCase()}`}
+                        onClick={() => setSelectedIntermarketAsset(asset)}
+                        className="min-w-0 w-full text-left p-3 sm:py-3.5 sm:px-3.5 bg-white dark:bg-[#101318] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] transition-colors flex flex-col justify-between gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                      >
+                        <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
+                          <span className="text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] truncate">
+                            {displayLabel}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-0.5 text-[11px] font-semibold font-mono-numbers tabular-nums whitespace-nowrap shrink-0 ${
+                              isUp
+                                ? 'text-[#059669] dark:text-[#00A878]'
+                                : isDown
+                                ? 'text-[#E11D48] dark:text-[#E05260]'
+                                : 'text-[#526071] dark:text-[#929BA9]'
+                            }`}
+                          >
+                            {isUp ? (
+                              <ArrowUpRight className="w-3 h-3 stroke-[2]" />
+                            ) : isDown ? (
+                              <ArrowDownRight className="w-3 h-3 stroke-[2]" />
+                            ) : (
+                              <Minus className="w-3 h-3 stroke-[2]" />
+                            )}
+                            <span>
+                              {!isAssetAvailable
+                                ? '0.00%'
+                                : isUp
+                                ? `+${asset.changePercent.toFixed(2)}%`
+                                : `${asset.changePercent.toFixed(2)}%`}
+                            </span>
+                          </span>
+                        </div>
+
+                        <div className="text-base sm:text-lg font-bold font-mono-numbers tabular-nums tracking-tight text-[#0F172A] dark:text-[#F2F4F7] truncate">
+                          {formattedPrice}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span
+                            data-testid={`intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
+                            className={`text-[10px] font-semibold uppercase tracking-[0.04em] truncate block ${
+                              asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                                ? 'text-[#059669] dark:text-[#00A878]'
+                                : asset.goldCorrelationEffect === 'BEARISH_GOLD'
+                                ? 'text-[#E11D48] dark:text-[#E05260]'
+                                : 'text-[#526071] dark:text-[#929BA9]'
+                            }`}
+                          >
+                            {asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                              ? 'BULLISH XAU'
+                              : asset.goldCorrelationEffect === 'BEARISH_GOLD'
+                              ? 'BEARISH XAU'
+                              : tr('NETRAL XAU', 'NEUTRAL XAU')}
+                          </span>
+                          {asset.intradayReversalState && asset.intradayReversalState !== 'NONE' && (
+                            <span
+                              data-testid={`intermarket-reversal-${asset.symbol.toLowerCase()}`}
+                              className="text-[10px] font-semibold font-mono-numbers text-[#526071] dark:text-[#929BA9] truncate shrink-0"
+                              title={isEn ? asset.intradayWindowLabelEn : asset.intradayWindowLabelId}
+                            >
+                              {asset.intradayReversalState === 'BEARISH_REVERSAL_FROM_SPIKE'
+                                ? tr('↺ Fade Spike', '↺ Fade Spike')
+                                : tr('↺ Rebound', '↺ Rebound')}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(activeMatrix.preNewsFlow?.yieldCurve ||
+                  (snapshot.intermarketPulse.us10y?.isAvailable !== false &&
+                    snapshot.intermarketPulse.us10y?.price > 0 &&
+                    us02yPulse.isAvailable !== false &&
+                    us02yPulse.price > 0) ||
+                  snapshot.intermarketPulse.vix?.isAvailable ||
+                  snapshot.intermarketPulse.goldPositioning?.isAvailable ||
+                  snapshot.intermarketPulse.rbobGasoline?.isAvailable ||
+                  snapshot.intermarketPulse.creditSpread?.isAvailable ||
+                  snapshot.intermarketPulse.realYieldProxy?.isAvailable ||
+                  snapshot.intermarketPulse.fredMacro?.isAvailable) && (
+                  <div
+                    data-testid="macro-intermarket-context-bar"
+                    className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums"
+                  >
+                    {(() => {
+                      const liveSpread =
+                        snapshot.intermarketPulse.us10y?.isAvailable !== false &&
+                        snapshot.intermarketPulse.us10y?.price > 0 &&
+                        us02yPulse.isAvailable !== false &&
+                        us02yPulse.price > 0
+                          ? Number((snapshot.intermarketPulse.us10y.price - us02yPulse.price).toFixed(3))
+                          : activeMatrix.preNewsFlow?.yieldCurve?.spread2s10s ?? null;
+                      if (liveSpread === null || !Number.isFinite(liveSpread)) return null;
+                      return (
+                        <span>
+                          2s10s{' '}
+                          <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                            {liveSpread >= 0 ? '+' : ''}
+                            {liveSpread.toFixed(2)}%
+                          </strong>
+                        </span>
+                      );
+                    })()}
+                    {snapshot.intermarketPulse.vix?.isAvailable && (
+                      <span>
+                        VIX{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.vix.price.toFixed(2)}
+                        </strong>{' '}
+                        ({snapshot.intermarketPulse.vix.changePercent >= 0 ? '+' : ''}
+                        {snapshot.intermarketPulse.vix.changePercent.toFixed(2)}%)
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.goldPositioning?.isAvailable && (
+                      <span>
+                        GC=F 3D{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.goldPositioning.change3dPercent >= 0 ? '+' : ''}
+                          {snapshot.intermarketPulse.goldPositioning.change3dPercent.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.rbobGasoline?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.rbobGasoline.noteEn : snapshot.intermarketPulse.rbobGasoline.noteId}>
+                        RBOB 20D{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct >= 0 ? '+' : ''}
+                          {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.creditSpread?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.creditSpread.noteEn : snapshot.intermarketPulse.creditSpread.noteId}>
+                        HYG/IEF{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.creditSpread.spreadPct >= 0 ? '+' : ''}
+                          {snapshot.intermarketPulse.creditSpread.spreadPct.toFixed(2)}%
+                        </strong>
+                        {snapshot.intermarketPulse.creditSpread.isWideningStress
+                          ? tr(' · Stress', ' · Stress')
+                          : ''}
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.realYieldProxy?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.realYieldProxy.noteEn : snapshot.intermarketPulse.realYieldProxy.noteId}>
+                        TIP/IEF{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct >= 0 ? '+' : ''}
+                          {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.realYield10y?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.realYield10y.noteEn : snapshot.intermarketPulse.fredMacro.realYield10y.noteId}>
+                        DFII10{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.fredMacro.realYield10y.realYieldPercent.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.breakeven10y?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.breakeven10y.noteEn : snapshot.intermarketPulse.fredMacro.breakeven10y.noteId}>
+                        T10YIE{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.fredMacro.breakeven10y.breakevenPercent.toFixed(2)}%
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.walcl?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.walcl.noteEn : snapshot.intermarketPulse.fredMacro.walcl.noteId}>
+                        WALCL{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          ${(snapshot.intermarketPulse.fredMacro.walcl.latestBillions / 1000).toFixed(2)}T ·{' '}
+                          {snapshot.intermarketPulse.fredMacro.walcl.regime === 'QE_EXPANSION'
+                            ? 'QE'
+                            : snapshot.intermarketPulse.fredMacro.walcl.regime === 'QT_RUNOFF'
+                            ? 'QT'
+                            : 'Ample'}
+                        </strong>
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.hyOas?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.hyOas.noteEn : snapshot.intermarketPulse.fredMacro.hyOas.noteId}>
+                        HY OAS{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {Math.round(snapshot.intermarketPulse.fredMacro.hyOas.oasBps)}bps
+                        </strong>
+                        {snapshot.intermarketPulse.fredMacro.hyOas.isWideningStress
+                          ? tr(' · Stress', ' · Stress')
+                          : ''}
+                      </span>
+                    )}
+                    {snapshot.intermarketPulse.fredMacro?.sofr?.isAvailable && (
+                      <span title={isEn ? snapshot.intermarketPulse.fredMacro.sofr.noteEn : snapshot.intermarketPulse.fredMacro.sofr.noteId}>
+                        SOFR{' '}
+                        <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                          {snapshot.intermarketPulse.fredMacro.sofr.sofrPercent.toFixed(2)}%
+                        </strong>
+                        {snapshot.intermarketPulse.fredMacro.sofr.isFundingSpike
+                          ? tr(' · Spike', ' · Spike')
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Right (5 cols): CME FedWatch Card */}
+              <div
+                data-testid="macro-cme-fedwatch-card"
+                className="lg:col-span-5 min-w-0 overflow-hidden rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-4 sm:p-5 flex flex-col justify-between gap-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-0.5 min-w-0">
+                    <h2 className="text-xs font-bold uppercase tracking-[0.08em] text-[#0F172A] dark:text-[#F2F4F7]">
+                      {tr('CME FedWatch · FOMC', 'CME FedWatch · FOMC')}
+                    </h2>
+                    <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] truncate">
+                      {activeFedWatch.fomcMeetingDate}
+                    </p>
+                  </div>
+
+                  <span
+                    data-testid="macro-cme-fedwatch-source"
+                    className="text-[11px] text-[#526071] dark:text-[#929BA9] text-right max-w-[55%] truncate shrink-0"
+                  >
+                    {activeFedWatch.isAvailable
+                      ? activeFedWatch.sourceLabel || tr('Live Sync', 'Live Sync')
+                      : tr('Belum tersedia', 'Unavailable')}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 divide-x divide-[#E4E4E7] dark:divide-[#20252D] py-2.5 border-y border-[#E4E4E7] dark:border-[#20252D] font-mono-numbers tabular-nums">
+                  <div className="pr-2.5">
+                    <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">
+                      {tr('Rate Hike', 'Hike')}
+                    </span>
+                    <span className="text-lg sm:text-xl font-bold text-[#0F172A] dark:text-[#F2F4F7] mt-0.5 block">
+                      {activeFedWatch.isAvailable && activeFedWatch.hikeProbability !== null
+                        ? `${activeFedWatch.hikeProbability.toFixed(1)}%`
+                        : '—'}
+                    </span>
+                  </div>
+
+                  <div className="px-2.5">
+                    <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">
+                      {tr('Hold', 'Hold')}
+                    </span>
+                    <span className="text-lg sm:text-xl font-bold text-[#0F172A] dark:text-[#F2F4F7] mt-0.5 block">
+                      {activeFedWatch.isAvailable && activeFedWatch.holdProbability !== null
+                        ? `${activeFedWatch.holdProbability.toFixed(1)}%`
+                        : '—'}
+                    </span>
+                  </div>
+
+                  <div className="pl-2.5">
+                    <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">
+                      {tr('Rate Cut', 'Cut')}
+                    </span>
+                    <span className="text-lg sm:text-xl font-bold text-[#0F172A] dark:text-[#F2F4F7] mt-0.5 block">
+                      {activeFedWatch.isAvailable && activeFedWatch.cutProbability !== null
+                        ? `${activeFedWatch.cutProbability.toFixed(1)}%`
+                        : '—'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2 font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+                    <span>
+                      Implied:{' '}
+                      <strong className="text-[#0F172A] dark:text-[#F2F4F7]">
+                        {activeFedWatch.isAvailable && typeof activeFedWatch.impliedFedFundsRate === 'number'
+                          ? `${activeFedWatch.impliedFedFundsRate.toFixed(2)}%`
+                          : '—'}
+                      </strong>
+                    </span>
+                    {activeFedWatch.isAvailable && activeFedWatch.targetRateRange && (
+                      <span>{activeFedWatch.targetRateRange}</span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                    {activeFedWatch.isAvailable
+                      ? isEn
+                        ? activeFedWatch.summaryNoteEn
+                        : activeFedWatch.summaryNoteId
+                      : tr(
+                          'Menunggu sinkronisasi probabilitas futures atau grounding berikutnya.',
+                          'Awaiting next futures or grounding sync.'
+                        )}
+                  </p>
+                </div>
+              </div>
+            </section>
+
+            {/* LAYER 3: UNIFIED TABBED DEEP-DIVE PANEL */}
+            <MacroDeepDivePanel
+              primaryEv={primaryEv}
+              activeMatrix={activeMatrix}
+              dualHorizon={dualHorizon}
+              displayedPreNewsFlow={displayedPreNewsFlow}
+              isPreReleaseUnrecorded={isPreReleaseUnrecorded}
+              activeFrozenPreRelease={activeFrozenPreRelease}
+              spikeTargetMap={spikeTargetMap}
+              hasConfluenceCandles={hasConfluenceCandles}
+              hasConfluenceLevels={hasConfluenceLevels}
+              amdPhase={amdState?.phase}
+              amdGatekeeperStatus={amdState?.gatekeeperStatus}
+              amdIsManualOverride={amdState?.isManualOverride}
+              amdHeadlineId={amdState?.headlineId}
+              amdDetailId={amdState?.detailId}
+              amdNextSessionProjectionId={amdState?.nextSessionProjectionId}
+              manualAmdOverride={manualAmdOverride}
+              sessionLabelForAmd={sessionLabelForAmd}
+              confluenceStatus={{
+                isLoading: confluenceData.isLoading,
+                isRefreshing: confluenceData.isRefreshing,
+                isMarketOpen: confluenceData.isMarketOpen,
+                twelveDataError: confluenceData.twelveDataError,
+                onRefresh: () => void confluenceData.refresh(true),
+                onLoadSampleOrCache: () => confluenceData.loadSampleOrCachedCandles(),
+              }}
+              biasHistory={biasHistory}
+              conciseExecutionPoints={conciseExecutionPoints}
+              conciseThesisPoints={conciseThesisPoints}
+              pillarBadgeLabel={pillarBadgeLabel}
+              officialMacroDigest={snapshot.officialMacroDigest}
+            />
+
+            {/* LAYER 4: INSTITUTIONAL UPCOMING CALENDAR */}
+            <PreNewsCalendarSection
+              events={preNewsUpcomingEvents}
+              timelineClusters={preNewsTimelineClusters}
+              clusterEvents={clusterEvents}
+              nowMs={nowMs}
+              calendarViewMode={calendarViewMode}
+              onCalendarViewModeChange={setCalendarViewMode}
+              showFullCalendar={showFullCalendar}
+              onShowFullCalendarChange={setShowFullCalendar}
+              searchQuery={searchQuery}
+              onSearchQueryChange={setSearchQuery}
+              expandedIds={expandedCalendarEventIds}
+              onToggleExpand={toggleExpandedEvent}
+              onSelectEventGroup={handleSelectEventGroup}
+              onSwitchToPostNews={() => setActiveNewsTab('POST_NEWS')}
+              pillarBadgeLabel={pillarBadgeLabel}
+            />
           </>
         );
       })()}
@@ -4233,20 +3374,20 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
           ===================================================================== */}
       {activeNewsTab === 'POST_NEWS' && (
         <div data-testid="macro-tab-view-post-news" className="space-y-6">
-          {/* 2A — SYSTEM 2 EVALUASI POST-NEWS (JENDELA AKTIF 2 JAM VS PRE-NEWS LOCKED) */}
+          {/* 2A — SYSTEM 2 EVALUASI POST-NEWS */}
           <section
             aria-label={tr('Evaluasi Post-News', 'Post-News Evaluation')}
             data-testid="macro-post-news-evaluation-card"
-            className="space-y-4 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
+            className="rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-5 sm:p-6 space-y-5"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
                   {tr('2. EVALUASI POST-NEWS (JENDELA 2 JAM)', '2. POST-NEWS EVALUATION (2H WINDOW)')}
                 </h2>
                 {threeSystemState && (
                   <span
-                    className={`inline-flex items-center px-2 py-0.5 rounded bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-[10px] font-mono-numbers uppercase font-bold ${
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-mono-numbers uppercase font-bold ${
                       threeSystemState.system2PostNews.status === 'ACTIVE_2H'
                         ? 'text-[#059669] dark:text-[#00A878]'
                         : threeSystemState.system2PostNews.status === 'PENDING_ACTUAL'
@@ -4254,16 +3395,19 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         : 'text-[#526071] dark:text-[#929BA9]'
                     }`}
                   >
-                    {threeSystemState.system2PostNews.status === 'ACTIVE_2H'
-                      ? tr(
-                          `AKTIF · ${Math.max(1, Math.ceil(threeSystemState.system2PostNews.windowRemainingMs / 60_000))}M`,
-                          `ACTIVE · ${Math.max(1, Math.ceil(threeSystemState.system2PostNews.windowRemainingMs / 60_000))}M`
-                        )
-                      : threeSystemState.system2PostNews.status === 'PENDING_ACTUAL'
-                      ? tr('SINKRON ACTUAL', 'SYNCING ACTUAL')
-                      : threeSystemState.system2PostNews.status === 'OFF_ARCHIVED_2H'
-                      ? tr('OFF · ARSIP >2 JAM', 'OFF · ARCHIVED >2H')
-                      : tr('MENUNGGU RILIS', 'WAITING RELEASE')}
+                    <span className="text-[#E4E4E7] dark:text-[#20252D]">·</span>
+                    <span>
+                      {threeSystemState.system2PostNews.status === 'ACTIVE_2H'
+                        ? tr(
+                            `AKTIF · ${Math.max(1, Math.ceil(threeSystemState.system2PostNews.windowRemainingMs / 60_000))}M`,
+                            `ACTIVE · ${Math.max(1, Math.ceil(threeSystemState.system2PostNews.windowRemainingMs / 60_000))}M`
+                          )
+                        : threeSystemState.system2PostNews.status === 'PENDING_ACTUAL'
+                        ? tr('SINKRON ACTUAL', 'SYNCING ACTUAL')
+                        : threeSystemState.system2PostNews.status === 'OFF_ARCHIVED_2H'
+                        ? tr('OFF · ARSIP >2 JAM', 'OFF · ARCHIVED >2H')
+                        : tr('MENUNGGU RILIS', 'WAITING RELEASE')}
+                    </span>
                   </span>
                 )}
               </div>
@@ -4271,10 +3415,10 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               <button
                 type="button"
                 onClick={() => setShowTargetSelector(true)}
-                className="h-8 sm:h-9 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/40 dark:hover:border-white/40 text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="h-8 inline-flex items-center gap-1.5 px-3 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] hover:border-[#0F172A]/40 dark:hover:border-white/40 text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <span>
-                  {tr('Target Rilis (14H)', 'Target Release (14D)')} · {allEventGroups.length}
+                  {tr('Ganti Target (14H)', 'Change Target (14D)')} · {allEventGroups.length}
                 </span>
                 <ChevronDown className="w-3.5 h-3.5 stroke-[2] text-[#526071] dark:text-[#929BA9]" />
               </button>
@@ -4282,24 +3426,60 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
 
             {threeSystemState && (
               <div className="space-y-4">
-                <div className="space-y-0.5">
-                  <h3 className="text-sm sm:text-base font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                    {threeSystemState.system2PostNews.primaryTitle}
-                  </h3>
+                <div className="space-y-2">
                   <p className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
                     {formatTimestampWib(threeSystemState.system2PostNews.releaseDateIso, isEn ? 'en' : 'id')}{' '}
                     · Actual: <strong className="text-[#0F172A] dark:text-[#F2F4F7]">{threeSystemState.system2PostNews.actualSummary}</strong>
                   </p>
+                  {(() => {
+                    const postTitles = threeSystemState.system2PostNews.primaryTitle
+                      .split(/\s*&\s*/)
+                      .filter(Boolean);
+                    if (postTitles.length <= 1) {
+                      return (
+                        <h3 className="text-base sm:text-lg font-bold tracking-tight text-[#0F172A] dark:text-[#F2F4F7]">
+                          {threeSystemState.system2PostNews.primaryTitle}
+                        </h3>
+                      );
+                    }
+                    return (
+                      <div>
+                        <h3 className="sr-only">{threeSystemState.system2PostNews.primaryTitle}</h3>
+                        <div
+                          className={`grid grid-cols-1 divide-y divide-[#E4E4E7] dark:divide-[#20252D] ${
+                            postTitles.length === 2
+                              ? 'md:grid-cols-2 md:divide-y-0 md:divide-x'
+                              : postTitles.length === 3
+                              ? 'md:grid-cols-3 md:divide-y-0 md:divide-x'
+                              : 'lg:grid-cols-4 lg:divide-y-0 lg:divide-x'
+                          }`}
+                        >
+                          {postTitles.map((titlePart, idx) => (
+                            <span
+                              key={`${titlePart}-${idx}`}
+                              className={`text-sm sm:text-[15px] font-bold tracking-tight text-[#0F172A] dark:text-[#F2F4F7] leading-snug ${
+                                postTitles.length >= 4
+                                  ? 'py-1.5 first:pt-0 last:pb-0 lg:py-0 lg:px-4 lg:first:pl-0 lg:last:pr-0'
+                                  : 'py-1.5 first:pt-0 last:pb-0 md:py-0 md:px-4 md:first:pl-0 md:last:pr-0'
+                              }`}
+                            >
+                              {titlePart}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Comparison Grid: Pre-News Terkunci vs Post-News Aktual */}
-                <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[#E4E4E7] dark:divide-[#20252D] rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D]">
-                  <div className="p-4 space-y-2">
+                <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[#E4E4E7] dark:divide-[#20252D] rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D]">
+                  <div className="p-4 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9]">
                         {tr('Acuan Pre-News (Terkunci)', 'Pre-News Reference (Locked)')}
                       </span>
-                      <span className="text-[10px] font-mono-numbers text-[#526071] dark:text-[#929BA9]">
+                      <span className="text-[11px] font-mono-numbers text-[#526071] dark:text-[#929BA9]">
                         Fcst {threeSystemState.system1PreNews.forecast} · Prev {threeSystemState.system1PreNews.previous}
                       </span>
                     </div>
@@ -4313,20 +3493,64 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                             : 'text-[#0F172A] dark:text-[#F2F4F7]'
                         }`}
                       >
-                        {threeSystemState.system1PreNews.dominantBias}
+                        {threeSystemState.system1PreNews.dominantBias}{' '}
+                        {threeSystemState.system1PreNews.dominantBias === 'BUY'
+                          ? threeSystemState.system1PreNews.buyProbability
+                          : threeSystemState.system1PreNews.dominantBias === 'SELL'
+                          ? threeSystemState.system1PreNews.sellProbability
+                          : threeSystemState.system1PreNews.mixedProbability}%
                       </span>
                       <span className="text-xs text-[#526071] dark:text-[#929BA9]">
                         BUY {threeSystemState.system1PreNews.buyProbability}% · MIXED {threeSystemState.system1PreNews.mixedProbability}% · SELL {threeSystemState.system1PreNews.sellProbability}%
                       </span>
                     </div>
+                    <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#E4E4E7] dark:bg-[#161A22]">
+                      <div style={{ width: `${threeSystemState.system1PreNews.buyProbability}%` }} className="bg-[#059669] dark:bg-[#00A878]" />
+                      <div style={{ width: `${threeSystemState.system1PreNews.mixedProbability}%` }} className="bg-[#A1A1AA] dark:bg-[#3A4250]" />
+                      <div style={{ width: `${threeSystemState.system1PreNews.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
+                    </div>
+                    {(() => {
+                      const preDrivers = isEn
+                        ? threeSystemState.system1PreNews.reasonsEn
+                        : threeSystemState.system1PreNews.reasonsId;
+                      const items =
+                        preDrivers && preDrivers.length > 0
+                          ? preDrivers.slice(0, 2)
+                          : [
+                              isEn
+                                ? threeSystemState.system1PreNews.thesisEn
+                                : threeSystemState.system1PreNews.thesisId,
+                            ].filter(Boolean);
+                      if (items.length === 0) return null;
+                      return (
+                        <div className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-1.5">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9] block">
+                            {tr('Alasan Pre-News:', 'Pre-News Drivers:')}
+                          </span>
+                          <ul className="space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                            {items.map((reason, idx) => (
+                              <li key={idx} className="flex items-start gap-2">
+                                <span
+                                  className="font-mono-numbers tabular-nums text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0 pt-0.5"
+                                  aria-hidden="true"
+                                >
+                                  {idx + 1}.
+                                </span>
+                                <span className="flex-1 text-editorial-justify">{reason}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      );
+                    })()}
                   </div>
 
-                  <div className="p-4 space-y-2">
+                  <div className="p-4 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-[#0F172A] dark:text-[#F2F4F7]">
                         {tr('Hasil Post-News (Setelah Actual)', 'Post-News Outcome (After Actual)')}
                       </span>
-                      <span className="text-[10px] font-mono-numbers font-bold uppercase text-[#0F172A] dark:text-[#F2F4F7]">
+                      <span className="text-[11px] font-mono-numbers font-bold uppercase text-[#0F172A] dark:text-[#F2F4F7]">
                         {threeSystemState.system2PostNews.shiftVsPreNews === 'REVERSED_PIVOT'
                           ? tr('PINDAH HALUAN', 'REVERSED PIVOT')
                           : threeSystemState.system2PostNews.shiftVsPreNews === 'STRENGTHENED'
@@ -4356,21 +3580,26 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           : threeSystemState.system2PostNews.mixedProbability}%
                       </span>
                       <span className="text-xs text-[#526071] dark:text-[#929BA9]">
-                        BUY {threeSystemState.system2PostNews.buyProbability}% · SELL {threeSystemState.system2PostNews.sellProbability}%
+                        BUY {threeSystemState.system2PostNews.buyProbability}% · MIXED {threeSystemState.system2PostNews.mixedProbability}% · SELL {threeSystemState.system2PostNews.sellProbability}%
                       </span>
                     </div>
-                    <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#F4F4F5] dark:bg-[#161A22]">
+                    <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#E4E4E7] dark:bg-[#161A22]">
                       <div style={{ width: `${threeSystemState.system2PostNews.buyProbability}%` }} className="bg-[#059669] dark:bg-[#00A878]" />
-                      <div style={{ width: `${threeSystemState.system2PostNews.mixedProbability}%` }} className="bg-[#D4D4D8] dark:bg-[#3A4250]" />
+                      <div style={{ width: `${threeSystemState.system2PostNews.mixedProbability}%` }} className="bg-[#A1A1AA] dark:bg-[#3A4250]" />
                       <div style={{ width: `${threeSystemState.system2PostNews.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
                     </div>
+                    <p className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                      {isEn ? threeSystemState.system2PostNews.summaryEn : threeSystemState.system2PostNews.summaryId}
+                    </p>
                   </div>
                 </div>
 
-                <div className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] p-3.5 space-y-1.5 text-xs">
-                  <p className="text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                    {isEn ? threeSystemState.system2PostNews.summaryEn : threeSystemState.system2PostNews.summaryId}
-                  </p>
+                <div className="rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] px-4 py-3 space-y-1 text-xs">
+                  <span className="text-[11px] font-bold uppercase tracking-[0.06em] text-[#0F172A] dark:text-[#F2F4F7] block">
+                    {threeSystemState.system2PostNews.status === 'OFF_ARCHIVED_2H'
+                      ? tr('STATUS JENDELA 2 JAM · ARSIP POST-NEWS', '2H WINDOW STATUS · POST-NEWS ARCHIVED')
+                      : tr('ATURAN VALIDASI ENTRY M1/M5 POST-NEWS', 'POST-NEWS M1/M5 ENTRY VALIDATION RULE')}
+                  </span>
                   <p className="text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                     {threeSystemState.system2PostNews.status === 'OFF_ARCHIVED_2H'
                       ? tr(
@@ -4378,8 +3607,8 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           'The 2-hour Post-News active window has ended and is now OFF/archived. Continuous fundamental tracking continues in 3. News & Speech.'
                         )
                       : tr(
-                          'Validasi M1/M5 Post-News: Tunggu sapuan likuiditas awal (detik 0–3 menit) selesai, lalu konfirmasi Higher Low (BUY) atau Lower High (SELL) sebelum entry.',
-                          'Post-News M1/M5 Validation: Wait for the initial liquidity sweep (0–3m) to finish, then confirm Higher Low (BUY) or Lower High (SELL) before entering.'
+                          'Tunggu sapuan likuiditas awal (detik 0–3 menit) selesai, lalu konfirmasi Higher Low (BUY) atau Lower High (SELL) sebelum entry mengikuti arah hasil Actual.',
+                          'Wait for the initial liquidity sweep (0–3m) to finish, then confirm Higher Low (BUY) or Lower High (SELL) before entering with the Actual outcome.'
                         )}
                   </p>
                 </div>
@@ -4387,11 +3616,21 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             )}
           </section>
 
+          {/* 2A.5 — KINERJA AKURASI PRA-RILIS VS ACTUAL */}
+          <MacroPerformancePanel
+            summary={tradeNewsPerformance}
+            highImpactOnly={perfHighImpactOnly}
+            onHighImpactOnlyChange={setPerfHighImpactOnly}
+            selectableEventIds={selectablePostNewsEventIds}
+            activeClusterKey={threeSystemState?.system2PostNews.clusterKey}
+            onSelectEventGroup={handleSelectEventGroup}
+          />
+
           {/* 2B — RIWAYAT EVALUASI POST-NEWS (>2 JAM TERSIMPAN OFFLINE) */}
           {savedPostNewsEvaluations.length > 0 && (
             <section
               aria-label={tr('Riwayat Evaluasi Post-News', 'Saved Post-News Evaluations')}
-              className="space-y-3 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
+              className="rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-5 space-y-3"
             >
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
@@ -4401,16 +3640,28 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   {savedPostNewsEvaluations.length} {tr('sesi', 'sessions')}
                 </span>
               </div>
-              <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-y border-[#E4E4E7] dark:border-[#20252D]">
+              <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-t border-[#E4E4E7] dark:border-[#20252D]">
                 {savedPostNewsEvaluations.slice(0, 8).map((item) => (
                   <div key={item.clusterKey} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="min-w-0 space-y-0.5">
                       <span className="font-mono-numbers tabular-nums text-[11px] text-[#526071] dark:text-[#929BA9] block">
                         {formatTimestampWib(item.releaseDateIso, isEn ? 'en' : 'id')} · {item.actualSummary}
                       </span>
-                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7] block truncate">
-                        {item.primaryTitle}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {item.primaryTitle
+                          .split(/\s*&\s*/)
+                          .filter(Boolean)
+                          .map((titlePart, idx, arr) => (
+                            <React.Fragment key={`${titlePart}-${idx}`}>
+                              <span>{titlePart}</span>
+                              {idx < arr.length - 1 && (
+                                <span aria-hidden="true" className="text-[#D4D4D8] dark:text-[#3A4250]">
+                                  |
+                                </span>
+                              )}
+                            </React.Fragment>
+                          ))}
+                      </div>
                     </div>
                     <div className="flex items-center gap-3 font-mono-numbers tabular-nums shrink-0">
                       <span
@@ -4434,236 +3685,24 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             </section>
           )}
 
-          {/* 2C — ARSIP ACTUAL NEWS OFFLINE (LINTAS BULAN · TIDAK DI-RESET SAAT GANTI BULAN) */}
-          <section
-            aria-label={tr('Arsip Actual News Offline', 'Offline Released Actuals Archive')}
-            data-testid="macro-post-news-actuals-archive"
-            className="space-y-4 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-0.5">
-                <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-                  {tr('ARSIP ACTUAL NEWS OFFLINE (LINTAS BULAN)', 'OFFLINE ACTUALS ARCHIVE (CROSS-MONTH RETAINED)')}
-                </h2>
-                <p className="text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
-                  {postNewsActualEvents.length}{' '}
-                  {tr(
-                    'rilis actual tersimpan offline · tidak di-reset saat pergantian bulan',
-                    'released actuals stored offline · retained across month changes'
-                  )}
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {!isOfflineMode && (
-                  <button
-                    type="button"
-                    data-testid="macro-sync-archive-button"
-                    onClick={handleManualArchiveBackfill}
-                    disabled={isSyncingArchive}
-                    className="h-8 px-3 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncingArchive ? 'animate-spin' : ''}`} />
-                    <span>
-                      {isSyncingArchive
-                        ? tr('Sync...', 'Syncing...')
-                        : tr('Sinkron 90H', 'Sync 90D')}
-                    </span>
-                  </button>
-                )}
-
-                <div className="inline-flex items-center p-0.5 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D]">
-                  <button
-                    type="button"
-                    onClick={() => setPostNewsHighImpactOnly(false)}
-                    className={`h-7 px-3 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
-                      !postNewsHighImpactOnly
-                        ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                        : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                    }`}
-                  >
-                    {tr('Semua', 'All')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPostNewsHighImpactOnly(true)}
-                    className={`h-7 px-3 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
-                      postNewsHighImpactOnly
-                        ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                        : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                    }`}
-                  >
-                    {tr('High-Impact', 'High-Impact')}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {archiveSyncFeedback && (
-              <p className="text-xs font-medium text-[#059669] dark:text-[#00A878]">
-                {archiveSyncFeedback}
-              </p>
-            )}
-
-            <div className="space-y-2">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-[#526071] dark:text-[#929BA9] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={postNewsSearch}
-                  onChange={(e) => setPostNewsSearch(e.target.value)}
-                  placeholder={tr('Cari arsip actual offline (CPI, PPI, NFP, PCE, FOMC)...', 'Search offline actuals (CPI, PPI, NFP, PCE, FOMC)...')}
-                  className="w-full h-9 pl-9 pr-4 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                />
-              </div>
-
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
-                {QUICK_SEARCH_FILTERS.map((tag) => {
-                  const isSelected = (tag === 'ALL' && !postNewsSearch) || postNewsSearch.toUpperCase() === tag;
-                  return (
-                    <button
-                      key={`post-${tag}`}
-                      type="button"
-                      onClick={() => setPostNewsSearch(tag === 'ALL' ? '' : tag)}
-                      className={`h-7 px-3 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                          : 'bg-white dark:bg-[#101318] text-[#526071] dark:text-[#929BA9] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]'
-                      }`}
-                    >
-                      {tag === 'ALL' ? tr('Semua', 'All') : tag}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {postNewsActualEvents.length === 0 ? (
-              <div className="py-8 text-center space-y-2 border-t border-[#E4E4E7] dark:border-[#20252D]">
-                <p className="text-sm text-[#526071] dark:text-[#929BA9]">
-                  {tr(
-                    'Belum ada arsip data actual offline yang cocok dengan filter ini.',
-                    'No offline actual releases match this filter yet.'
-                  )}
-                </p>
-              </div>
-            ) : (
-              <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-t border-[#E4E4E7] dark:border-[#20252D]">
-                {postNewsActualEvents.map((ev) => {
-                  const isPrimaryItem =
-                    isPrimaryHighImpactEvent(ev) && snapshot.calendarEvents.some((c) => c.id === ev.id);
-                  const isActiveTarget = clusterEvents.some((c) => c.id === ev.id);
-                  const actualTextColorClass =
-                    ev.eventBiasForGold === 'BUY'
-                      ? 'text-[#059669] dark:text-[#00A878]'
-                      : ev.eventBiasForGold === 'SELL'
-                      ? 'text-[#E11D48] dark:text-[#E05260]'
-                      : 'text-[#0F172A] dark:text-[#F2F4F7]';
-                  const usdInterpretationLabel =
-                    ev.eventBiasForGold === 'SELL'
-                      ? tr('SELL XAU/USD · Good for USD', 'SELL XAU/USD · Good for USD')
-                      : ev.eventBiasForGold === 'BUY'
-                      ? tr('BUY XAU/USD · Bad for USD', 'BUY XAU/USD · Bad for USD')
-                      : tr('MIXED XAU/USD · Netral', 'MIXED XAU/USD · Neutral');
-                  const preNewsEval =
-                    ev.forecastNum !== null && ev.previousNum !== null
-                      ? evaluateSingleEventForGold(ev.title, null, ev.forecastNum, ev.previousNum)
-                      : null;
-                  const isFlipped = Boolean(
-                    preNewsEval &&
-                      preNewsEval.bias !== 'MIXED' &&
-                      ev.eventBiasForGold !== 'MIXED' &&
-                      preNewsEval.bias !== ev.eventBiasForGold
-                  );
-                  const isExpanded = Boolean(expandedCalendarEventIds[`post-${ev.id}`]);
-
-                  return (
-                    <div
-                      key={`post-ev-${ev.id}-${ev.date}`}
-                      className="py-4 space-y-3 lg:space-y-0 lg:grid lg:grid-cols-12 lg:gap-x-6 lg:gap-y-2.5 lg:items-start"
-                    >
-                      <div className="flex items-start justify-between gap-3 lg:col-span-7 min-w-0">
-                        <div className="min-w-0 space-y-1 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums">
-                            <span>{formatTimestampWib(ev.date, isEn ? 'en' : 'id')}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-sans">{pillarBadgeLabel(ev.pillar)}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-sans">{ev.impact}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-sans font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                              {tr('Arsip Offline', 'Offline Archive')}
-                            </span>
-                          </div>
-                          <h3 className="text-sm sm:text-[15px] font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                            {ev.title}
-                          </h3>
-                        </div>
-
-                        {isPrimaryItem && !isActiveTarget && (
-                          <button
-                            type="button"
-                            onClick={() => handleSelectEventGroup(ev.id)}
-                            className="min-h-[32px] px-3.5 py-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0 cursor-pointer hover:bg-[#F4F4F5] dark:hover:bg-[#161A22]"
-                          >
-                            {tr('Analisis', 'Analyze')}
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-3 py-1 lg:py-0 lg:col-span-5 lg:col-start-8 lg:row-start-1 lg:row-span-2 lg:self-center lg:pl-6 lg:border-l lg:border-[#E4E4E7] lg:dark:border-[#20252D] font-mono-numbers tabular-nums">
-                        <div>
-                          <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">Previous</span>
-                          <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F2F4F7]">{ev.previous || '—'}</span>
-                        </div>
-                        <div>
-                          <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">Forecast</span>
-                          <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F2F4F7]">{ev.forecast || '—'}</span>
-                        </div>
-                        <div>
-                          <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] block">Actual</span>
-                          <span className={`text-sm font-bold ${actualTextColorClass}`}>{ev.actual}</span>
-                        </div>
-                      </div>
-
-                      <div className="space-y-1 lg:col-span-7 lg:col-start-1 min-w-0">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span className={`font-semibold ${actualTextColorClass}`}>{usdInterpretationLabel}</span>
-                            {preNewsEval && (
-                              <span className="font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                                · {`Pre ${preNewsEval.bias} → Post ${ev.eventBiasForGold}`}
-                              </span>
-                            )}
-                            {isFlipped && (
-                              <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
-                                · {tr('Surprise Reversal', 'Surprise Reversal')}
-                              </span>
-                            )}
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => toggleExpandedEvent(`post-${ev.id}`)}
-                            className="h-7 inline-flex items-center gap-1 px-3 py-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] transition-colors cursor-pointer"
-                          >
-                            <span>{isExpanded ? tr('Tutup Detail', 'Hide Note') : tr('Interpretasi', 'Interpretation')}</span>
-                            {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                          </button>
-                        </div>
-
-                        {isExpanded && (
-                          <p className="text-xs sm:text-[13px] text-[#526071] dark:text-[#929BA9] leading-relaxed pt-1 text-editorial-justify">
-                            {isEn ? ev.biasReasonEn : ev.biasReasonId}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+          {/* 2C — ARSIP ACTUAL NEWS OFFLINE (LINTAS BULAN) */}
+          <PostNewsArchiveSection
+            events={postNewsActualEvents}
+            calendarEventsLive={snapshot.calendarEvents}
+            clusterEvents={clusterEvents}
+            isOfflineMode={isOfflineMode}
+            isSyncingArchive={isSyncingArchive}
+            archiveSyncFeedback={archiveSyncFeedback}
+            postNewsHighImpactOnly={postNewsHighImpactOnly}
+            onPostNewsHighImpactOnlyChange={setPostNewsHighImpactOnly}
+            postNewsSearch={postNewsSearch}
+            onPostNewsSearchChange={setPostNewsSearch}
+            expandedIds={expandedCalendarEventIds}
+            onToggleExpand={toggleExpandedEvent}
+            onManualArchiveBackfill={handleManualArchiveBackfill}
+            onSelectEventGroup={handleSelectEventGroup}
+            pillarBadgeLabel={pillarBadgeLabel}
+          />
         </div>
       )}
 
@@ -4677,7 +3716,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             <section
               aria-label={tr('Pulse Fundamental Berita & Pidato', 'News & Speech Fundamental Pulse')}
               data-testid="macro-news-speech-pulse-card"
-              className="space-y-4 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D]"
+              className="rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-5 sm:p-6 space-y-5"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
@@ -4696,66 +3735,71 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                 </span>
               </div>
 
-              <div className="space-y-2.5 max-w-xl">
-                <div className="flex flex-wrap items-baseline gap-2.5">
-                  <span
-                    className={`text-3xl sm:text-4xl font-bold tracking-tight font-mono-numbers tabular-nums ${
-                      threeSystemState.system3LivePulse.dominantBias === 'BUY'
-                        ? 'text-[#059669] dark:text-[#00A878]'
+              <div className="space-y-4">
+                <div className="space-y-3 max-w-xl">
+                  <div className="flex flex-wrap items-baseline gap-2.5">
+                    <span
+                      className={`text-3xl sm:text-4xl font-bold tracking-tight font-mono-numbers tabular-nums ${
+                        threeSystemState.system3LivePulse.dominantBias === 'BUY'
+                          ? 'text-[#059669] dark:text-[#00A878]'
+                          : threeSystemState.system3LivePulse.dominantBias === 'SELL'
+                          ? 'text-[#E11D48] dark:text-[#E05260]'
+                          : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                      }`}
+                    >
+                      {threeSystemState.system3LivePulse.dominantBias}{' '}
+                      {threeSystemState.system3LivePulse.dominantBias === 'BUY'
+                        ? threeSystemState.system3LivePulse.buyProbability
                         : threeSystemState.system3LivePulse.dominantBias === 'SELL'
-                        ? 'text-[#E11D48] dark:text-[#E05260]'
-                        : 'text-[#0F172A] dark:text-[#F2F4F7]'
-                    }`}
-                  >
-                    {threeSystemState.system3LivePulse.dominantBias}{' '}
-                    {threeSystemState.system3LivePulse.dominantBias === 'BUY'
-                      ? threeSystemState.system3LivePulse.buyProbability
-                      : threeSystemState.system3LivePulse.dominantBias === 'SELL'
-                      ? threeSystemState.system3LivePulse.sellProbability
-                      : threeSystemState.system3LivePulse.mixedProbability}%
-                  </span>
-                  <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                    · {tr('Arsip Actual Offline:', 'Offline Actuals:')} {threeSystemState.system3LivePulse.offlineActualsCount}
-                  </span>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#F4F4F5] dark:bg-[#161A22]">
-                    <div style={{ width: `${threeSystemState.system3LivePulse.buyProbability}%` }} className="bg-[#059669] dark:bg-[#00A878]" />
-                    <div style={{ width: `${threeSystemState.system3LivePulse.mixedProbability}%` }} className="bg-[#D4D4D8] dark:bg-[#3A4250]" />
-                    <div style={{ width: `${threeSystemState.system3LivePulse.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
+                        ? threeSystemState.system3LivePulse.sellProbability
+                        : threeSystemState.system3LivePulse.mixedProbability}%
+                    </span>
+                    <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+                      · {tr('Arsip Actual Offline:', 'Offline Actuals:')} {threeSystemState.system3LivePulse.offlineActualsCount}
+                    </span>
                   </div>
-                  <div className="flex items-center justify-between text-[11px] font-mono-numbers tabular-nums">
-                    <span className="font-semibold text-[#059669] dark:text-[#00A878]">
-                      BUY {threeSystemState.system3LivePulse.buyProbability}%
-                    </span>
-                    <span className="font-semibold text-[#526071] dark:text-[#929BA9]">
-                      MIXED {threeSystemState.system3LivePulse.mixedProbability}%
-                    </span>
-                    <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
-                      SELL {threeSystemState.system3LivePulse.sellProbability}%
-                    </span>
+
+                  <div className="space-y-1.5">
+                    <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-[#F4F4F5] dark:bg-[#161A22]">
+                      <div style={{ width: `${threeSystemState.system3LivePulse.buyProbability}%` }} className="bg-[#059669] dark:bg-[#00A878]" />
+                      <div style={{ width: `${threeSystemState.system3LivePulse.mixedProbability}%` }} className="bg-[#D4D4D8] dark:bg-[#3A4250]" />
+                      <div style={{ width: `${threeSystemState.system3LivePulse.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono-numbers tabular-nums">
+                      <span className="font-semibold text-[#059669] dark:text-[#00A878]">
+                        BUY {threeSystemState.system3LivePulse.buyProbability}%
+                      </span>
+                      <span className="font-semibold text-[#526071] dark:text-[#929BA9]">
+                        MIXED {threeSystemState.system3LivePulse.mixedProbability}%
+                      </span>
+                      <span className="font-semibold text-[#E11D48] dark:text-[#E05260]">
+                        SELL {threeSystemState.system3LivePulse.sellProbability}%
+                      </span>
+                    </div>
                   </div>
                 </div>
 
-                <p className="text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                  {isEn ? threeSystemState.system3LivePulse.summaryEn : threeSystemState.system3LivePulse.summaryId}
-                </p>
-                <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
-                  {isEn
-                    ? threeSystemState.system3LivePulse.offlinePillarSummaryEn
-                    : threeSystemState.system3LivePulse.offlinePillarSummaryId}
-                </p>
+                <div className="space-y-2 pt-1 border-t border-[#E4E4E7] dark:border-[#20252D]">
+                  <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                    {isEn ? threeSystemState.system3LivePulse.summaryEn : threeSystemState.system3LivePulse.summaryId}
+                  </p>
+                  <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
+                    {isEn
+                      ? threeSystemState.system3LivePulse.offlinePillarSummaryEn
+                      : threeSystemState.system3LivePulse.offlinePillarSummaryId}
+                  </p>
+                </div>
+
                 {threeSystemState.system3LivePulse.tacticalOverlay &&
                   threeSystemState.system3LivePulse.tacticalOverlay.status !== 'NORMAL' && (
                     <div
                       data-testid="system3-tactical-overlay-note"
-                      className={`mt-2 pl-3 border-l-2 space-y-0.5 ${
+                      className={`rounded-lg border px-3.5 py-2.5 bg-[#FAFAFA] dark:bg-[#0B0E13] space-y-1 ${
                         threeSystemState.system3LivePulse.tacticalOverlay.status === 'COUNTER_RALLY_RISK'
-                          ? 'border-[#059669] dark:border-[#00A878]'
+                          ? 'border-[#059669]/35 dark:border-[#00A878]/35'
                           : threeSystemState.system3LivePulse.tacticalOverlay.status === 'COUNTER_DROP_RISK'
-                          ? 'border-[#E11D48] dark:border-[#E05260]'
-                          : 'border-[#D97706] dark:border-[#F59E0B]'
+                          ? 'border-[#E11D48]/35 dark:border-[#E05260]/35'
+                          : 'border-[#D97706]/35 dark:border-[#F59E0B]/35'
                       }`}
                     >
                       <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-[#0F172A] dark:text-[#F2F4F7]">
@@ -4763,7 +3807,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           ? threeSystemState.system3LivePulse.tacticalOverlay.badgeEn
                           : threeSystemState.system3LivePulse.tacticalOverlay.badgeId}
                       </div>
-                      <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                         {isEn
                           ? threeSystemState.system3LivePulse.tacticalOverlay.detailEn
                           : threeSystemState.system3LivePulse.tacticalOverlay.detailId}
@@ -4775,7 +3819,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               {/* Compact Clickable Intermarket Strip inside Tab 3 */}
               <div
                 data-testid="tab3-macro-intermarket-grid"
-                className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-[#E4E4E7] dark:divide-[#20252D] border border-[#E4E4E7] dark:border-[#20252D] rounded-xl bg-white dark:bg-[#101318] overflow-hidden"
+                className="grid grid-cols-2 sm:grid-cols-4 gap-px bg-[#E4E4E7] dark:bg-[#20252D] border border-[#E4E4E7] dark:border-[#20252D] rounded-lg overflow-hidden"
               >
                 {intermarketList.map((asset) => {
                   const displayLabel =
@@ -4803,7 +3847,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       type="button"
                       data-testid={`tab3-intermarket-card-${asset.symbol.toLowerCase()}`}
                       onClick={() => setSelectedIntermarketAsset(asset)}
-                      className="p-3 text-left hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] transition-colors flex flex-col justify-between gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                      className="min-w-0 w-full p-3 text-left bg-[#FAFAFA] dark:bg-[#0B0E13] hover:bg-white dark:hover:bg-[#161A22] transition-colors flex flex-col justify-between gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
                     >
                       <div className="flex items-center justify-between gap-1 text-[11px]">
                         <span className="font-semibold text-[#526071] dark:text-[#929BA9] truncate">
@@ -4840,25 +3884,35 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       </div>
 
                       <div className="flex items-center justify-between gap-2 pt-0.5 w-full">
-                        <span
-                          data-testid={`tab3-intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
-                          className={`inline-flex items-center text-[10px] font-semibold uppercase tracking-wider ${
-                            asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                              ? 'text-[#059669] dark:text-[#00A878]'
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            data-testid={`tab3-intermarket-xau-badge-${asset.symbol.toLowerCase()}`}
+                            className={`inline-flex items-center text-[10px] font-semibold uppercase tracking-wider truncate ${
+                              asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                                ? 'text-[#059669] dark:text-[#00A878]'
+                                : asset.goldCorrelationEffect === 'BEARISH_GOLD'
+                                ? 'text-[#E11D48] dark:text-[#E05260]'
+                                : 'text-[#526071] dark:text-[#929BA9]'
+                            }`}
+                          >
+                            {asset.goldCorrelationEffect === 'BULLISH_GOLD'
+                              ? 'BULLISH XAU'
                               : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                              ? 'text-[#E11D48] dark:text-[#E05260]'
-                              : 'text-[#526071] dark:text-[#929BA9]'
-                          }`}
-                        >
-                          {asset.goldCorrelationEffect === 'BULLISH_GOLD'
-                            ? 'BULLISH XAU'
-                            : asset.goldCorrelationEffect === 'BEARISH_GOLD'
-                            ? 'BEARISH XAU'
-                            : tr('NETRAL XAU', 'NEUTRAL XAU')}
-                        </span>
-                        <span className="text-[11px] font-sans text-[#526071] dark:text-[#929BA9] font-medium">
-                          {tr('Detail', 'Detail')}
-                        </span>
+                              ? 'BEARISH XAU'
+                              : tr('NETRAL XAU', 'NEUTRAL XAU')}
+                          </span>
+                          {asset.intradayReversalState && asset.intradayReversalState !== 'NONE' && (
+                            <span
+                              className="text-[10px] font-semibold font-mono-numbers text-[#526071] dark:text-[#929BA9] truncate"
+                              title={isEn ? asset.intradayWindowLabelEn : asset.intradayWindowLabelId}
+                            >
+                              {asset.intradayReversalState === 'BEARISH_REVERSAL_FROM_SPIKE'
+                                ? tr('↺ Fade', '↺ Fade')
+                                : tr('↺ Reb', '↺ Reb')}
+                            </span>
+                          )}
+                        </div>
+                        <ChevronRight className="w-3.5 h-3.5 text-[#526071] dark:text-[#929BA9] shrink-0" />
                       </div>
                     </button>
                   );
@@ -4871,7 +3925,11 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   us02yPulse.isAvailable !== false &&
                   us02yPulse.price > 0) ||
                 snapshot.intermarketPulse.vix?.isAvailable ||
-                snapshot.intermarketPulse.goldPositioning?.isAvailable) && (
+                snapshot.intermarketPulse.goldPositioning?.isAvailable ||
+                snapshot.intermarketPulse.rbobGasoline?.isAvailable ||
+                snapshot.intermarketPulse.creditSpread?.isAvailable ||
+                snapshot.intermarketPulse.realYieldProxy?.isAvailable ||
+                snapshot.intermarketPulse.fredMacro?.isAvailable) && (
                 <div
                   data-testid="tab3-macro-intermarket-context-bar"
                   className="pt-0.5 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums"
@@ -4915,6 +3973,87 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       </span>
                     </span>
                   )}
+                  {snapshot.intermarketPulse.rbobGasoline?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.rbobGasoline.noteEn : snapshot.intermarketPulse.rbobGasoline.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">RBOB 20D:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct >= 0 ? '+' : ''}
+                        {snapshot.intermarketPulse.rbobGasoline.change20dAvgPct.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.creditSpread?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.creditSpread.noteEn : snapshot.intermarketPulse.creditSpread.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">HYG/IEF:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.creditSpread.spreadPct >= 0 ? '+' : ''}
+                        {snapshot.intermarketPulse.creditSpread.spreadPct.toFixed(2)}%
+                      </span>
+                      {snapshot.intermarketPulse.creditSpread.isWideningStress
+                        ? tr(' · Stress', ' · Stress')
+                        : ''}
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.realYieldProxy?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.realYieldProxy.noteEn : snapshot.intermarketPulse.realYieldProxy.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">TIP/IEF:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct >= 0 ? '+' : ''}
+                        {snapshot.intermarketPulse.realYieldProxy.tipMinusIefPct.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.realYield10y?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.realYield10y.noteEn : snapshot.intermarketPulse.fredMacro.realYield10y.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">DFII10:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.fredMacro.realYield10y.realYieldPercent.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.breakeven10y?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.breakeven10y.noteEn : snapshot.intermarketPulse.fredMacro.breakeven10y.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">T10YIE:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.fredMacro.breakeven10y.breakevenPercent.toFixed(2)}%
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.walcl?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.walcl.noteEn : snapshot.intermarketPulse.fredMacro.walcl.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">WALCL:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        ${(snapshot.intermarketPulse.fredMacro.walcl.latestBillions / 1000).toFixed(2)}T ·{' '}
+                        {snapshot.intermarketPulse.fredMacro.walcl.regime === 'QE_EXPANSION'
+                          ? 'QE'
+                          : snapshot.intermarketPulse.fredMacro.walcl.regime === 'QT_RUNOFF'
+                          ? 'QT'
+                          : 'Ample'}
+                      </span>
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.hyOas?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.hyOas.noteEn : snapshot.intermarketPulse.fredMacro.hyOas.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">HY OAS:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {Math.round(snapshot.intermarketPulse.fredMacro.hyOas.oasBps)}bps
+                      </span>
+                      {snapshot.intermarketPulse.fredMacro.hyOas.isWideningStress
+                        ? tr(' · Stress', ' · Stress')
+                        : ''}
+                    </span>
+                  )}
+                  {snapshot.intermarketPulse.fredMacro?.sofr?.isAvailable && (
+                    <span title={isEn ? snapshot.intermarketPulse.fredMacro.sofr.noteEn : snapshot.intermarketPulse.fredMacro.sofr.noteId}>
+                      <span className="font-sans font-medium text-[#526071] dark:text-[#929BA9]">SOFR:</span>{' '}
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {snapshot.intermarketPulse.fredMacro.sofr.sofrPercent.toFixed(2)}%
+                      </span>
+                      {snapshot.intermarketPulse.fredMacro.sofr.isFundingSpike
+                        ? tr(' · Spike', ' · Spike')
+                        : ''}
+                    </span>
+                  )}
                 </div>
               )}
             </section>
@@ -4925,7 +4064,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             <section
               ref={speechScheduleSectionRef}
               aria-label={tr('Jadwal Pidato Fed', 'Fed Speech Schedule')}
-              className="space-y-3 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D] scroll-mt-20"
+              className="rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-5 space-y-3 scroll-mt-20"
             >
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
@@ -4935,7 +4074,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   {speechCalendarEvents.length}
                 </span>
               </div>
-              <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-y border-[#E4E4E7] dark:border-[#20252D]">
+              <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D] border-t border-[#E4E4E7] dark:border-[#20252D]">
                 {paginatedSpeechCalendarEvents.map((ev) => (
                   <div key={`speech-${ev.id}`} className="py-2.5 flex items-center justify-between gap-3 text-xs">
                     <div className="min-w-0 space-y-0.5">
@@ -4946,7 +4085,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         {ev.title}
                       </span>
                     </div>
-                    <span className="text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0">
+                    <span className="text-[11px] font-semibold font-mono-numbers text-[#526071] dark:text-[#929BA9] shrink-0">
                       {ev.eventBiasForGold}
                     </span>
                   </div>
@@ -4954,7 +4093,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               </div>
 
               {totalSpeechSchedulePages > 1 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E4E4E7] dark:border-[#20252D]">
                   <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
                     {(safeSpeechSchedulePage - 1) * SPEECH_SCHEDULE_ITEMS_PER_PAGE + 1}–
                     {Math.min(
@@ -4971,7 +4110,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         setSpeechSchedulePage(Math.max(1, safeSpeechSchedulePage - 1));
                         scrollSectionTopIfNeeded(speechScheduleSectionRef.current);
                       }}
-                      className="min-h-[36px] px-3 py-1 rounded-full border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                      className="h-8 px-3 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
                       aria-label={tr('Jadwal Pidato Sebelumnya', 'Previous Fed Speech Page')}
                     >
                       <ChevronLeft className="w-3.5 h-3.5 stroke-[2]" />
@@ -4987,7 +4126,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                         setSpeechSchedulePage(Math.min(totalSpeechSchedulePages, safeSpeechSchedulePage + 1));
                         scrollSectionTopIfNeeded(speechScheduleSectionRef.current);
                       }}
-                      className="min-h-[36px] px-3 py-1 rounded-full border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                      className="h-8 px-3 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
                       aria-label={tr('Jadwal Pidato Berikutnya', 'Next Fed Speech Page')}
                     >
                       <span className="hidden sm:inline">{tr('Berikutnya', 'Next')}</span>
@@ -5004,7 +4143,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             ref={newsSpeechSectionRef}
             aria-label={tr('Arsip Berita dan Speech Bulanan', 'Monthly News & Speech Offline Feed')}
             data-testid="macro-monthly-news-speech-feed"
-            className="space-y-4 pb-6 border-b border-[#E4E4E7] dark:border-[#20252D] scroll-mt-20"
+            className="rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-5 sm:p-6 space-y-4 scroll-mt-20"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-0.5">
@@ -5020,7 +4159,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                 </p>
               </div>
 
-              <div className="inline-flex items-center p-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D]">
+              <div className="inline-flex items-center p-0.5 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D]">
                 {(
                   [
                     { id: 'ALL', labelId: 'Semua', labelEn: 'All' },
@@ -5035,7 +4174,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       setNewsSpeechFilter(opt.id);
                       setNewsSpeechPage(1);
                     }}
-                    className={`min-h-[32px] px-3 py-1 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`h-7 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       newsSpeechFilter === opt.id
                         ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
                         : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
@@ -5048,7 +4187,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             </div>
 
             <div className="relative">
-              <Search className="w-4 h-4 text-[#526071] dark:text-[#929BA9] absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-[#526071] dark:text-[#929BA9] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={newsSpeechSearch}
@@ -5057,7 +4196,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                   setNewsSpeechPage(1);
                 }}
                 placeholder={tr('Cari berita, Powell, Trump, FOMC, Tariff, Oil...', 'Search news, Powell, Trump, FOMC, Tariff, Oil...')}
-                className="w-full min-h-[40px] pl-10 pr-4 py-2 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] text-xs sm:text-sm text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                className="w-full h-9 pl-9 pr-4 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] placeholder-[#526071] dark:placeholder-[#929BA9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
               />
             </div>
 
@@ -5131,7 +4270,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           setNewsSpeechPage(Math.max(1, safeNewsSpeechPage - 1));
                           scrollSectionTopIfNeeded(newsSpeechSectionRef.current);
                         }}
-                        className="min-h-[36px] px-3 py-1 rounded-full border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                        className="h-8 px-3 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
                         aria-label={tr('Halaman Berita Sebelumnya', 'Previous News Page')}
                       >
                         <ChevronLeft className="w-3.5 h-3.5 stroke-[2]" />
@@ -5149,7 +4288,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                           setNewsSpeechPage(Math.min(totalNewsSpeechPages, safeNewsSpeechPage + 1));
                           scrollSectionTopIfNeeded(newsSpeechSectionRef.current);
                         }}
-                        className="min-h-[36px] px-3 py-1 rounded-full border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                        className="h-8 px-3 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#0B0E13] text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
                         aria-label={tr('Halaman Berita Berikutnya', 'Next News Page')}
                       >
                         <span className="hidden sm:inline">{tr('Berikutnya', 'Next')}</span>
@@ -5162,114 +4301,114 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             )}
           </section>
 
-      {/* SECTION 08 — FUNDAMENTAL ARGUMENTS / ADU ARGUMEN (DIRECT ON CANVAS IN VIEW 3) */}
-      <section
-        aria-label={tr('Adu Argumen Fundamental', 'Fundamental Arguments')}
-        data-testid="macro-arguments-section"
-        className="space-y-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
-              {tr('ADU ARGUMEN FUNDAMENTAL', 'FUNDAMENTAL ARGUMENTS')}
-            </h2>
-            <p className="text-xs text-[#526071] dark:text-[#929BA9]">
-              {tr('Ketuk faktor argumen untuk detail pendukung', 'Tap any argument for supporting detail')}
-            </p>
-          </div>
-
-          <div className="inline-flex items-center p-1 rounded-full bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-none">
-            {(['BOTH', 'BUY', 'SELL'] as const).map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setArgumentTab(tab)}
-                className={`min-h-[32px] px-3.5 py-1 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                  argumentTab === tab
-                    ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
-                    : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
-                }`}
-              >
-                {tab === 'BOTH' ? tr('Semua', 'Both') : tab}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div
-          className={`grid grid-cols-1 gap-6 ${
-            argumentTab === 'BOTH' ? 'md:grid-cols-2 md:gap-8' : ''
-          }`}
-        >
-          {(argumentTab === 'BOTH' || argumentTab === 'BUY') && (
-            <div className="space-y-2">
-              <div className="pb-2 border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-[0.08em] text-[#059669] dark:text-[#00A878]">
-                  {tr('BULLISH ARGUMENTS · BUY', 'BULLISH ARGUMENTS · BUY')}
-                </h3>
-                <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                  {activeMatrix.buyArguments.length}
-                </span>
+          {/* SECTION 08 — FUNDAMENTAL ARGUMENTS / ADU ARGUMEN */}
+          <section
+            aria-label={tr('Adu Argumen Fundamental', 'Fundamental Arguments')}
+            data-testid="macro-arguments-section"
+            className="rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <h2 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#526071] dark:text-[#929BA9]">
+                  {tr('ADU ARGUMEN FUNDAMENTAL', 'FUNDAMENTAL ARGUMENTS')}
+                </h2>
+                <p className="text-xs text-[#526071] dark:text-[#929BA9] text-editorial-justify">
+                  {tr('Ketuk faktor argumen untuk detail pendukung', 'Tap any argument for supporting detail')}
+                </p>
               </div>
 
-              <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
-                {activeMatrix.buyArguments.map((arg, i) => (
+              <div className="inline-flex items-center p-0.5 rounded-lg bg-[#FAFAFA] dark:bg-[#0B0E13] border border-[#E4E4E7] dark:border-[#20252D]">
+                {(['BOTH', 'BUY', 'SELL'] as const).map((tab) => (
                   <button
-                    key={`buy-${i}`}
+                    key={tab}
                     type="button"
-                    onClick={() => setSelectedArgument({ side: 'BUY', item: arg })}
-                    className="w-full py-3.5 px-2 text-left flex items-start justify-between gap-3 rounded-lg hover:bg-[#FAFAFA] dark:hover:bg-[#101318] transition-colors cursor-pointer min-h-[52px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                    onClick={() => setArgumentTab(tab)}
+                    className={`h-7 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
+                      argumentTab === tab
+                        ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
+                        : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                    }`}
                   >
-                    <div className="min-w-0 space-y-1">
-                      <span className="text-[11px] font-semibold text-[#059669] dark:text-[#00A878] block">
-                        {pillarBadgeLabel(arg.pillar)} · {arg.tag}
-                      </span>
-                      <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                        {isEn ? arg.textEn : arg.textId}
-                      </p>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-[#526071] dark:text-[#929BA9] shrink-0 mt-1" />
+                    {tab === 'BOTH' ? tr('Semua', 'Both') : tab}
                   </button>
                 ))}
               </div>
             </div>
-          )}
 
-          {(argumentTab === 'BOTH' || argumentTab === 'SELL') && (
-            <div className="space-y-2">
-              <div className="pb-2 border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-[0.08em] text-[#E11D48] dark:text-[#E05260]">
-                  {tr('BEARISH ARGUMENTS · SELL', 'BEARISH ARGUMENTS · SELL')}
-                </h3>
-                <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
-                  {activeMatrix.sellArguments.length}
-                </span>
-              </div>
+            <div
+              className={`grid grid-cols-1 gap-6 ${
+                argumentTab === 'BOTH' ? 'md:grid-cols-2 md:gap-8' : ''
+              }`}
+            >
+              {(argumentTab === 'BOTH' || argumentTab === 'BUY') && (
+                <div className="space-y-2">
+                  <div className="pb-2 border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-[0.08em] text-[#059669] dark:text-[#00A878]">
+                      {tr('BULLISH ARGUMENTS · BUY', 'BULLISH ARGUMENTS · BUY')}
+                    </h3>
+                    <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+                      {activeMatrix.buyArguments.length}
+                    </span>
+                  </div>
 
-              <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
-                {activeMatrix.sellArguments.map((arg, i) => (
-                  <button
-                    key={`sell-${i}`}
-                    type="button"
-                    onClick={() => setSelectedArgument({ side: 'SELL', item: arg })}
-                    className="w-full py-3.5 px-2 text-left flex items-start justify-between gap-3 rounded-lg hover:bg-[#FAFAFA] dark:hover:bg-[#101318] transition-colors cursor-pointer min-h-[52px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <span className="text-[11px] font-semibold text-[#E11D48] dark:text-[#E05260] block">
-                        {pillarBadgeLabel(arg.pillar)} · {arg.tag}
-                      </span>
-                      <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                        {isEn ? arg.textEn : arg.textId}
-                      </p>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-[#526071] dark:text-[#929BA9] shrink-0 mt-1" />
-                  </button>
-                ))}
-              </div>
+                  <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
+                    {activeMatrix.buyArguments.map((arg, i) => (
+                      <button
+                        key={`buy-${i}`}
+                        type="button"
+                        onClick={() => setSelectedArgument({ side: 'BUY', item: arg })}
+                        className="w-full py-3 px-2 text-left flex items-start justify-between gap-3 rounded-lg hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] transition-colors cursor-pointer min-h-[52px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <span className="text-[11px] font-semibold text-[#059669] dark:text-[#00A878] block">
+                            {pillarBadgeLabel(arg.pillar)} · {arg.tag}
+                          </span>
+                          <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                            {isEn ? arg.textEn : arg.textId}
+                          </p>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-[#526071] dark:text-[#929BA9] shrink-0 mt-1" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(argumentTab === 'BOTH' || argumentTab === 'SELL') && (
+                <div className="space-y-2">
+                  <div className="pb-2 border-b border-[#E4E4E7] dark:border-[#20252D] flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-[0.08em] text-[#E11D48] dark:text-[#E05260]">
+                      {tr('BEARISH ARGUMENTS · SELL', 'BEARISH ARGUMENTS · SELL')}
+                    </h3>
+                    <span className="text-xs font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+                      {activeMatrix.sellArguments.length}
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-[#E4E4E7] dark:divide-[#20252D]">
+                    {activeMatrix.sellArguments.map((arg, i) => (
+                      <button
+                        key={`sell-${i}`}
+                        type="button"
+                        onClick={() => setSelectedArgument({ side: 'SELL', item: arg })}
+                        className="w-full py-3 px-2 text-left flex items-start justify-between gap-3 rounded-lg hover:bg-[#FAFAFA] dark:hover:bg-[#161A22] transition-colors cursor-pointer min-h-[52px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <span className="text-[11px] font-semibold text-[#E11D48] dark:text-[#E05260] block">
+                            {pillarBadgeLabel(arg.pillar)} · {arg.tag}
+                          </span>
+                          <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                            {isEn ? arg.textEn : arg.textId}
+                          </p>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-[#526071] dark:text-[#929BA9] shrink-0 mt-1" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      </section>
+          </section>
         </div>
       )}
 

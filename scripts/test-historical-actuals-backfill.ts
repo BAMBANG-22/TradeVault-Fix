@@ -208,8 +208,8 @@ assert.ok(mappedNfp, 'Non Farm Payrolls must map cleanly to Non-Farm Employment 
 assert.equal(mappedNfp?.actual, '227K');
 assert.equal(mappedNfp?.eventBiasForGold, 'SELL');
 
-const mappedClaims = mappedTv.find((e) => e.title === 'Initial Jobless Claims');
-assert.ok(mappedClaims, 'Initial Jobless Claims without scale should normalize >1000 numbers into K');
+const mappedClaims = mappedTv.find((e) => e.title === 'Unemployment Claims');
+assert.ok(mappedClaims, 'Initial Jobless Claims should map to canonical Unemployment Claims and normalize >1000 numbers into K');
 assert.equal(mappedClaims?.actual, '215K');
 assert.equal(mappedClaims?.isInverseIndicator, true);
 assert.equal(mappedClaims?.eventBiasForGold, 'SELL');

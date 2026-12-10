@@ -2,6 +2,19 @@ import { TradingAccount, PreTradeChecklistItem, PlaybookSetup } from './trade';
 
 export type CurrencyCode = 'USD' | 'IDR' | 'EUR';
 
+export type CapitalTransactionType = 'DEPOSIT' | 'WITHDRAWAL';
+
+export interface CapitalTransaction {
+  id: string;
+  type: CapitalTransactionType;
+  amount: number; // Always positive (> 0) in account currency
+  dateTime: string; // ISO format: YYYY-MM-DDTHH:mm
+  accountId?: string; // Multi-account identifier (defaults to ACC-PRIMARY)
+  note?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface AppSettings {
   currency: CurrencyCode;
   currencySymbol: string;
@@ -32,6 +45,7 @@ export interface AppSettings {
   targetMonthlyReturnPercent: number; // e.g. 8%
   totalDeposits?: number; // cumulative external deposits (excluded from trading profit)
   totalWithdrawals?: number; // cumulative external withdrawals (excluded from trading loss)
+  capitalTransactions?: CapitalTransaction[]; // timestamped deposit/withdrawal ledger entries
   // Multi-account / sub-portfolio & workflow extensions (100% backward-compatible optional fields)
   accounts?: TradingAccount[];
   activeAccountId?: string; // 'ALL' or specific TradingAccount.id

@@ -556,6 +556,8 @@ export function validateAndNormalizeSettingsRecord(raw: unknown): ValidatedSetti
     'xauusdPointValue',
     'xauusdTickSize',
     'xauusdTickValue',
+    'xauusdPipSize',
+    'xauusdPipValuePer001Lot',
     'xauusdMinLot',
     'xauusdLotStep',
     'defaultLeverage',
@@ -568,6 +570,8 @@ export function validateAndNormalizeSettingsRecord(raw: unknown): ValidatedSetti
     'maxConsecutiveLossLimit',
     'maxDrawdownLimitPercent',
     'targetMonthlyReturnPercent',
+    'totalDeposits',
+    'totalWithdrawals',
   ];
 
   const normalized: AppSettings = {
@@ -605,6 +609,40 @@ export function validateAndNormalizeSettingsRecord(raw: unknown): ValidatedSetti
       };
     }
     normalized.resetTimezone = obj.resetTimezone.trim();
+  }
+
+  if (obj.riskCapitalBasis === 'EQUITY' || obj.riskCapitalBasis === 'BALANCE') {
+    normalized.riskCapitalBasis = obj.riskCapitalBasis;
+  }
+  if (typeof obj.dailyLossAlertEnabled === 'boolean') {
+    normalized.dailyLossAlertEnabled = obj.dailyLossAlertEnabled;
+  }
+  if (typeof obj.stopTradingAlertEnabled === 'boolean') {
+    normalized.stopTradingAlertEnabled = obj.stopTradingAlertEnabled;
+  }
+  if (typeof obj.activeAccountId === 'string' && obj.activeAccountId.trim() !== '') {
+    normalized.activeAccountId = obj.activeAccountId.trim();
+  }
+  if (Array.isArray(obj.accounts)) {
+    normalized.accounts = obj.accounts as AppSettings['accounts'];
+  }
+  if (Array.isArray(obj.preTradeChecklist)) {
+    normalized.preTradeChecklist = obj.preTradeChecklist as AppSettings['preTradeChecklist'];
+  }
+  if (Array.isArray(obj.playbooks)) {
+    normalized.playbooks = obj.playbooks as AppSettings['playbooks'];
+  }
+  if (Array.isArray(obj.capitalTransactions)) {
+    normalized.capitalTransactions = (obj.capitalTransactions as any[]).filter(
+      (tx) =>
+        tx &&
+        typeof tx.id === 'string' &&
+        (tx.type === 'DEPOSIT' || tx.type === 'WITHDRAWAL') &&
+        typeof tx.amount === 'number' &&
+        Number.isFinite(tx.amount) &&
+        tx.amount > 0 &&
+        typeof tx.dateTime === 'string'
+    );
   }
 
   for (const key of numericKeys) {

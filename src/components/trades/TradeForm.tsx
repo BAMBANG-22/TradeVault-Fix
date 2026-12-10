@@ -51,6 +51,7 @@ import {
   useGlobalCurrency,
 } from '../../utils/currencyRate';
 import {
+  prepareCrispMt5Screenshot,
   scanTradeScreenshotOrUrl,
   resolveTradingViewSnapshotUrl,
 } from '../../utils/tradeScreenshotScanner';
@@ -871,13 +872,16 @@ export const TradeForm: React.FC<TradeFormProps> = ({
     }
 
     try {
-      const compressedDataUrl = await compressAndResizeImage(file);
+      const [compressedDataUrl, crispScanDataUrl] = await Promise.all([
+        compressAndResizeImage(file),
+        prepareCrispMt5Screenshot(file, 1600, 3200, 0.95),
+      ]);
       setScreenshotUrl(compressedDataUrl);
       setScanResultFeedback(null);
-      // Auto-trigger ultra-fast AI scan immediately
+      // Auto-trigger ultra-fast AI scan using the crisp non-JPEG copy
       handleScanScreenshotAIRef.current
-        ? handleScanScreenshotAIRef.current(compressedDataUrl)
-        : handleScanScreenshotAI(compressedDataUrl);
+        ? handleScanScreenshotAIRef.current(crispScanDataUrl)
+        : handleScanScreenshotAI(crispScanDataUrl);
     } catch {
       triggerValidationError(
         tr('Gagal memproses file gambar.', 'Failed to process image file.')

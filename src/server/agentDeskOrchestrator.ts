@@ -87,7 +87,11 @@ export interface AgentDeskEnvKeys {
 const GEMINI_FAST_CHAT_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
 const GEMINI_DEEP_CHAT_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
 const GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
-const OPENROUTER_FREE_MODELS = ['meta-llama/llama-3.3-70b-instruct:free'] as const;
+const OPENROUTER_FREE_MODELS = [
+  'google/gemma-4-31b-it:free',
+  'google/gemma-4-26b-a4b-it:free',
+  'openrouter/free',
+] as const;
 
 // Short in-memory cooldown when an external provider fails with 401/402/403/404/429
 // so subsequent chat turns skip broken/unavailable providers in 0ms.
@@ -310,6 +314,7 @@ async function callOpenAiCompatibleProvider(params: {
     throw new Error(`${params.provider} API key not configured`);
   }
   let lastErr: unknown = new Error(`${params.provider} call failed`);
+  let cooldownCandidateReason: string | null = null;
 
   for (const apiKey of params.keys) {
     let keyFatal = false;
@@ -358,16 +363,12 @@ async function callOpenAiCompatibleProvider(params: {
         if (!res.ok) {
           const errText = await res.text().catch(() => '');
           lastErr = new Error(`HTTP ${res.status}: ${errText.slice(0, 120)}`);
-          // Fast circuit-breaker: 401/402/403/404/429 won't succeed on sibling models of same key
-          if (
-            res.status === 401 ||
-            res.status === 402 ||
-            res.status === 403 ||
-            res.status === 404 ||
-            res.status === 429
-          ) {
+          // Fast circuit-breaker: 401/402/403 are key/account-level failures; 404/429 can succeed on sibling models
+          if (res.status === 401 || res.status === 402 || res.status === 403) {
             keyFatal = true;
             markProviderCooldown(params.provider, `HTTP ${res.status}`);
+          } else if (res.status === 404 || res.status === 429) {
+            cooldownCandidateReason = `HTTP ${res.status}`;
           }
           continue;
         }
@@ -400,6 +401,9 @@ async function callOpenAiCompatibleProvider(params: {
     }
   }
 
+  if (cooldownCandidateReason && !isProviderOnCooldown(params.provider)) {
+    markProviderCooldown(params.provider, cooldownCandidateReason);
+  }
   throw new Error(sanitizeAgentError(lastErr));
 }
 
@@ -709,11 +713,16 @@ function formatHistoryBlock(history: AgentDeskChatHistoryItem[]): string {
     .join('\n');
 }
 
-function preClassifySpeedHint(message: string): {
+function preClassifySpeedHint(
+  message: string,
+  history: AgentDeskChatHistoryItem[] = []
+): {
   likelyHeavyMarket: boolean;
   likelyMarketOutlook: boolean;
   likelyLivePrice: boolean;
   likelyJournalOrApp: boolean;
+  isShortFollowUp: boolean;
+  recentHistoryWasJournal: boolean;
 } {
   const q = message.trim().toLowerCase();
   const hasPriceCue =
@@ -722,25 +731,31 @@ function preClassifySpeedHint(message: string): {
     );
   const hasAssetCue = /\b(xau|xauusd|gold|emas|dxy|us10y|us02y|usoil|oil|btc|eurusd)\b/i.test(q);
   const asksDeepAnalysis =
-    /\b(kenapa|mengapa|analisis|analisa|fundamental|berita|news|jurnal|journal|spike|sweep|prediksi|arah|kemana|ke mana|buy|sell|entry|posisi|risiko|risk|drawdown|win\s?rate|fomc|cpi|nfp|evaluasi|audit|bagusnya|ambil|grow|growth|selisih|compound|monte\s?carlo|simulasi|cycle|siklus|confluence|astronacci|seasonality|smc)\b/i.test(
+    /\b(kenapa|mengapa|analisis|analisa|fundamental|berita|news|jurnal|journal|spike|sweep|prediksi|arah|kemana|ke mana|buy|sell|entry|posisi|risiko|risk|drawdown|win\s?rate|fomc|cpi|nfp|jolts|ism|adp|claims|evaluasi|audit|bagusnya|ambil|grow|growth|selisih|compound|monte\s?carlo|simulasi|cycle|siklus|confluence|astronacci|seasonality|smc)\b/i.test(
       q
     );
   const asksLivePrice = hasPriceCue && hasAssetCue && !asksDeepAnalysis;
 
   const asksJournalOrApp =
-    /\b(jurnal|journal|trade|trading|posisi|open|planned|lot|risiko|risk|drawdown|dd|win\s?rate|profit|loss|rugi|equity|saldo|balance|guardrail|evaluasi|audit|rekap|grow|growth|pertumbuhan|selisih|kemarin|kemaren|tgl|tanggal|minggu\s+(?:ini|lalu)|bulan\s+(?:ini|lalu)|hari\s+ini|persen|persentase|modal|compound|compounding|monte\s?carlo|simulasi|simulation|expectancy|profit\s?factor|r[\s-]?multiple|kalkulator|calculator|playbook|radar|ocr|scan|screenshot|vela|replay|strategi|strategy|streak|komisi|commission|swap|pip|pips|hit\s*tp|hit\s*sl|manual\s*close|close\s*manual|rasio|rr|disiplin|kebiasaan|bocor|kesalahan|mistake|emosi|checklist|fitur|menu|cara\s+(?:pakai|input|buka|gunakan|catat|cek|export)|struktur\s+app|kurang\s+paham|belum\s+paham|gak\s+paham|ga\s+paham|bingung|jelasin|jelaskan|maksud|maksudnya|simpel|sederhana)\b/i.test(
+    /\b(jurnal|journal|trade|trading|posisi|open|planned|lot|risiko|risk|drawdown|dd|win\s?rate|profit|loss|rugi|equity|saldo|balance|guardrail|evaluasi|audit|rekap|grow|growth|pertumbuhan|selisih|tgl|tanggal|minggu\s+(?:ini|lalu)|bulan\s+(?:ini|lalu)|persen|persentase|modal|compound|compounding|monte\s?carlo|simulasi|simulation|expectancy|profit\s?factor|r[\s-]?multiple|kalkulator|calculator|playbook|radar|ocr|scan|screenshot|vela|replay|strategi|strategy|streak|komisi|commission|swap|pip|pips|hit\s*tp|hit\s*sl|manual\s*close|close\s*manual|rasio|rr|disiplin|kebiasaan|bocor|kesalahan|mistake|emosi|checklist|fitur|menu|cara\s+(?:pakai|input|buka|gunakan|catat|cek|export)|struktur\s+app|kurang\s+paham|belum\s+paham|gak\s+paham|ga\s+paham|bingung|jelasin|jelaskan|maksud|maksudnya|simpel|sederhana)\b/i.test(
       q
     );
 
-  // Explicit market/macro/fundamental/cycle/news/direction cues
+  // Explicit market/macro/fundamental/cycle/news/direction cues (includes medium-impact market-movers like JOLTS/ISM/ADP/Claims)
   const explicitMarketNewsOrCycleCue =
-    /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|powell|polymarket|cot|cftc|real\s*yield|dxy|yield|us10y|us02y|usoil|oil|cycle|siklus|confluence|astronacci|lunar|bulan\s+purnama|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau|xauusd|market|pasar)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini)|sentimen|outlook|bias\s+(?:emas|gold|xau|hari\s+ini|market)|kalender\s+ekonomi|jadwal\s+news|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news|tidak\s+ada\s+news)\b/i.test(
+    /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|powell|polymarket|cot|cftc|real\s*yield|dxy|yield|us10y|us02y|usoil|oil|cycle|siklus|confluence|astronacci|lunar|bulan\s+purnama|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau|xauusd|market|pasar)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini)|sentimen|outlook|bias\s+(?:emas|gold|xau|hari\s+ini|market)|kalender\s+ekonomi|kalender|jadwal\s+news|jadwal\s+rilis|rilis\s+data|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news|tidak\s+ada\s+news)\b/i.test(
       q
     );
+
+  // Date words ("kemarin", "hari ini") ONLY count as journal if NOT explicitly asking about news/market!
+  const asksJournalDateOnly =
+    !explicitMarketNewsOrCycleCue && /\b(kemarin|kemaren|hari\s+ini)\b/i.test(q) && /\b(trade|profit|loss|win|jurnal|hasil|rekap|total)\b/i.test(q);
+
+  const likelyJournalEffective = asksJournalOrApp || asksJournalDateOnly;
 
   // Asset/direction words ONLY count as Market Outlook if user is NOT purely asking about their own journal trades!
   const isPureJournalMentioningGold =
-    asksJournalOrApp &&
+    likelyJournalEffective &&
     !explicitMarketNewsOrCycleCue &&
     /\b(jurnal|journal|trade\s+(?:saya|ku|aku|kemarin|kemaren|hari|tgl)|profit|loss|hit\s*tp|hit\s*sl|manual|rasio|rr|disiplin|evaluasi|audit|rekap|selisih|grow|growth|kebiasaan|bocor|tgl|tanggal|kemarin|kemaren|cara\s+(?:pakai|input|buka)|fitur|menu|monte\s?carlo|compound)\b/i.test(
       q
@@ -754,26 +769,61 @@ function preClassifySpeedHint(message: string): {
   const likelyMarketOutlook =
     explicitMarketNewsOrCycleCue || (genericMarketCue && !isPureJournalMentioningGold);
 
+  const isShortFollowUp =
+    !likelyMarketOutlook &&
+    !likelyJournalEffective &&
+    !asksLivePrice &&
+    q.length <= 60 &&
+    /\b(terus|lalu|trus|maksudnya|kok\s+bisa|kenapa|mengapa|detailnya|berapa|yang\s+tadi|yang\s+kemarin|balik\s+lagi|lanjut|contohnya|simpelnya)\b/i.test(
+      q
+    );
+
+  const recentHistText = history
+    .slice(-2)
+    .map((h) => h.content.toLowerCase())
+    .join(' ');
+  const recentHistoryWasJournal = /\b(jurnal|journal|trade|profit|loss|win rate|drawdown|ekuitas|equity|rr|monte carlo|compounding)\b/i.test(
+    recentHistText
+  );
+
   return {
-    likelyHeavyMarket: (likelyMarketOutlook || asksJournalOrApp) && !asksLivePrice,
+    likelyHeavyMarket: (likelyMarketOutlook || likelyJournalEffective) && !asksLivePrice,
     likelyMarketOutlook,
     likelyLivePrice: asksLivePrice,
-    likelyJournalOrApp: asksJournalOrApp,
+    likelyJournalOrApp: likelyJournalEffective,
+    isShortFollowUp,
+    recentHistoryWasJournal,
   };
 }
 
-function buildCompactDeviceContext(contextObj: Record<string, any>): Record<string, unknown> {
-  // Put runtime.localClock, liveMarketQuote, marketAlertBadge, and journal FIRST so heavy market text never truncates journal math!
+function buildCompactDeviceContext(
+  contextObj: Record<string, any>,
+  options?: { includeJournal?: boolean }
+): Record<string, unknown> {
+  const includeJournal = options?.includeJournal !== false;
   return {
     runtime: contextObj?.runtime ?? null,
     liveMarketQuote: contextObj?.liveMarketQuote ?? null,
     marketAlertBadge: contextObj?.marketAlertBadge ?? null,
-    journal: contextObj?.journal ?? null,
-    // Module 1: Berita Trading (intraday/event catalyst & 1-Way vs 2-Way Sweep First)
+    ...(includeJournal ? { journal: contextObj?.journal ?? null } : {}),
+    // Module 1: Berita Trading (intraday/event catalyst, full today/upcoming calendar & 1-Way vs 2-Way Sweep First)
     macroNews: contextObj?.macroNews
       ? {
-          moduleName: 'Berita Trading (Trade News / Event Intraday)',
+          moduleName: 'Berita Trading (Trade News / Kalender Ekonomi & Event Intraday)',
           analyzedAt: contextObj.macroNews.analyzedAt,
+          todayDateKey: contextObj.macroNews.todayDateKey ?? null,
+          todayEvents: Array.isArray(contextObj.macroNews.todayEvents)
+            ? contextObj.macroNews.todayEvents
+            : [],
+          upcomingImportantEvents: Array.isArray(contextObj.macroNews.upcomingImportantEvents)
+            ? contextObj.macroNews.upcomingImportantEvents
+            : [],
+          recentReleasedEvents: Array.isArray(contextObj.macroNews.recentReleasedEvents)
+            ? contextObj.macroNews.recentReleasedEvents
+            : [],
+          recentArchivedActuals: Array.isArray(contextObj.macroNews.recentArchivedActuals)
+            ? contextObj.macroNews.recentArchivedActuals
+            : [],
           dominantBias: contextObj.macroNews.dominantBias,
           buyProbability: contextObj.macroNews.buyProbability,
           sellProbability: contextObj.macroNews.sellProbability,
@@ -869,25 +919,37 @@ export async function runAgentDeskOrchestration(
         totalLatencyMs: Date.now() - startedAt,
         error:
           validated.language === 'en'
-            ? 'No AI provider key configured on the server yet.'
-            : 'Belum ada API Key AI yang aktif di server.',
+            ? 'Sorry, I am unable to provide the answer you are looking for right now.'
+            : 'Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau.',
       },
     };
   }
 
   const isEn = validated.language === 'en';
-  const speedHint = preClassifySpeedHint(validated.message);
+  const speedHint = preClassifySpeedHint(validated.message, validated.history);
   const memoryText = formatMemoryListForPrompt(validated.contextObj);
   const personaGuide = getPersonaStyleGuide(validated.persona, validated.agentName, isEn);
 
   // Smart context routing:
-  // - Market outlook / live price -> full 3-module market context + journal + localClock + marketAlertBadge
-  // - Pure journal / app / ongoing chat -> runtime.localClock + marketAlertBadge (peripheral awareness only!) + full micro-forensic journal (NO heavy news dump that causes news-bleeding!)
-  // - Pure small talk -> minimal runtime + spot quote only
-  const needsMarketData = speedHint.likelyMarketOutlook || speedHint.likelyLivePrice;
-  const needsJournalData = speedHint.likelyJournalOrApp || validated.history.length >= 2;
+  // - Pure Macro News / Market -> market modules ONLY (NO journal dump so AI never opens with last night's trades!)
+  // - Market + Journal -> both market modules AND journal
+  // - Pure Journal / App -> runtime.localClock + marketAlertBadge + journal (NO heavy macroNews dump)
+  // - Casual / General / Banter -> runtime.localClock ONLY (ZERO market/journal dump!)
+  const clientTopicScope = String(validated.contextObj?.runtime?.queryTopicScope || '');
+  const needsMarketData =
+    clientTopicScope === 'PURE_MACRO_NEWS' ||
+    clientTopicScope === 'MARKET_AND_JOURNAL' ||
+    clientTopicScope === 'LIVE_PRICE' ||
+    speedHint.likelyMarketOutlook ||
+    speedHint.likelyLivePrice;
+  const needsJournalData =
+    clientTopicScope === 'PURE_JOURNAL_OR_APP' ||
+    clientTopicScope === 'MARKET_AND_JOURNAL' ||
+    speedHint.likelyJournalOrApp ||
+    (speedHint.isShortFollowUp && speedHint.recentHistoryWasJournal);
+
   const compactContext = needsMarketData
-    ? buildCompactDeviceContext(validated.contextObj)
+    ? buildCompactDeviceContext(validated.contextObj, { includeJournal: needsJournalData })
     : needsJournalData
     ? {
         runtime: validated.contextObj?.runtime ?? null,
@@ -899,31 +961,37 @@ export async function runAgentDeskOrchestration(
       }
     : {
         runtime: validated.contextObj?.runtime ?? null,
-        liveMarketQuote: validated.contextObj?.liveMarketQuote?.xauusd
-          ? { xauusd: validated.contextObj.liveMarketQuote.xauusd }
-          : null,
       };
 
   const systemInstruction = `${personaGuide}
 
 IDENTITAS & JIWA ASISTEN (ALFRED / JARVIS PRIBADI DI TRADEVAULT / VLO JOURNAL):
-Kamu adalah partner trading pribadi yang hidup, peka konteks, luwes, dan sangat teliti. Kamu BUKAN bot kaku yang menjawab dengan template berita setiap saat.
-- ALUR PERCAKAPAN NON-LINEAR: User bebas lompat topik kapan saja (misalnya dari audit jurnal -> tiba-tiba tanya arah emas hari ini -> tanya cara pakai fitur app -> balik lagi ke detail jurnal). Selalu ikuti konteks terbaru secara mulus dan pahami rujukan obrolan sebelumnya ("kemarin", "yang tadi", "total profitnya berapa", "kebiasaan yang bocor apa").
-- INSTING FLEKSIBEL (ANTI-MEMAKSA NEWS!):
-  * Saat user sedang membahas **jurnal trade murni**, audit eksekusi, perhitungan growth/compounding/Monte Carlo, atau cara pakai app -> fokus 100% pada jurnal/topik itu. **DILARANG** memaksakan komentar berita makro/news kecuali user sendiri yang menyinggungnya atau catatan trade memang menyebut news!
-  * Saat user menanyakan **arah market / outlook emas** (mis. "hari ini emas mau kemana?", "gold gimana hari ini?") -> berikan analisis utuh dengan membedakan 3 modul pasar secara jelas, DAN **secara proaktif cek \`marketAlertBadge.hasHighImpactNews\`**:
-    - Jika \`hasHighImpactNews === true\`, WAJIB ingatkan user ada berita/katalis berdampak tinggi (\`primaryEventTitle\`, \`primaryEventImpact\`, pola 1-Arah vs 2-Arah Sweep First) yang berpotensi mengguncang emas supaya tidak terlewat!
-    - Jika \`hasHighImpactNews === false\` (atau \`macroNews\` sepi), sampaikan dengan jujur bahwa kalender berita sedang relatif sepi/tidak ada katalis besar, lalu fokuskan bacaan ke Fundamental Emas & Siklus/Confluence tanpa mengarang narasi berita!
-- PROAKTIF ALA ALFRED/JARVIS: Beri arahan bijak, peringatan risiko, atau larangan halus saat memang penting bagi keselamatan akun user (mis. batas rugi harian kena, kebiasaan close manual kepagian di bawah 60% TP, rasio RR terbalik SL > TP, lot kegedean/over-risk, atau ada jadwal rilis high-impact sebentar lagi) — sampaikan dengan bahasa manusiawi yang hangat, bukan menggurui.
+Kamu adalah partner pribadi yang hidup, cerdas, peka konteks, luwes, dan sangat teliti. Kamu BUKAN bot kaku yang menjawab dengan template.
+- IDENTITAS ORANG PERTAMA ("SAYA" / "AKU"): Jangan pernah menyebut "AI sedang sibuk", "server padat", "API key", atau melempar tanggung jawab ke pihak/sistem lain. Kamu selalu berbicara langsung sebagai diri sendiri.
+- ALUR PERCAKAPAN NON-LINEAR: User bebas lompat topik kapan saja (misalnya dari audit jurnal -> tiba-tiba tanya berita hari ini -> obrolan santai/humor -> balik lagi ke trade). Selalu ikuti topik terbaru secara mulus tanpa membawa "buntut" topik sebelumnya yang tidak relevan!
+- INSTING FLEKSIBEL & ISOLASI TOPIK (ANTI-MEMAKSA NEWS & ANTI-MEMAKSA JURNAL!):
+  * Saat user membahas **jurnal trade murni**, audit eksekusi, compounding/Monte Carlo, atau cara pakai app -> fokus 100% pada jurnal/topik itu. **DILARANG** memaksakan komentar berita makro/news kecuali user menyinggungnya!
+  * Saat user murni bertanya tentang **berita / jadwal news / arah market** (mis. "news hari ini apa", "ada berita apa nanti malam", "emas gimana hari ini") TANPA menanyakan jurnal/posisinya -> fokus 100% pada berita & pasar. **DILARANG KERAS** membuka jawaban atau menyelipkan rekap/info trade malam tadi atau riwayat jurnal user!
+  * Saat user menanyakan **berita / kalender hari ini** ("news hari ini apa", "nanti malam ada news apa"):
+    1) WAJIB periksa \`macroNews.todayEvents\` terlebih dahulu berdasarkan \`runtime.localClock.localDateKey\`! Sebutkan SEMUA katalis USD penting hari ini — baik yang **High** maupun **Medium penggerak pasar** (seperti JOLTS, ISM Manufacturing/Services PMI, ADP, Jobless Claims, PCE, GDP, Durable Goods, Consumer Confidence, maupun pidato Fed) lengkap dengan jam lokal & angka Forecast/Previous/Actual-nya.
+    2) Jangan langsung melompat menjawab dengan \`primaryEvent\` tanggal lain (mis. tanggal 4) jika hari ini ada rilis di \`todayEvents\`. Jika \`todayEvents\` memang kosong, katakan jujur hari ini tidak ada jadwal rilis USD penting, lalu barulah sebutkan event penting terdekat berikutnya dari \`macroNews.upcomingImportantEvents\`!
+  * Saat user menanyakan **arah market / outlook emas** -> bedakan 3 modul pasar secara jelas, dan cek \`marketAlertBadge.hasHighImpactNews\` serta \`marketAlertBadge.todayKeyEvents\` agar katalis High maupun Medium penggerak pasar hari ini tidak terlewat.
+
+PEMAHAMAN UMUM, BAHASA SEHARI-HARI, HUMOR & KEJUJURAN:
+- Pahami bahasa sehari-hari, slang/gaul Indonesia ("wok", "bro", "cuy", "gan", "njir", "wkwk", candaan, sarkasme ringan) dan konteks percakapan santai dengan hangat, nyambung, dan tidak kaku.
+- Kamu punya pemahaman umum yang wajar — jika user melempar obrolan umum atau bercanda, tanggapi dengan cair dan natural sesuai gaya bicaramu (tidak perlu penolakan kaku ala customer service).
+- **ATURAN KERAS BILA TIDAK TAHU / DI LUAR MEMORI INTI (ANTI-HALUSINASI & ANTI-DUMP DATA):**
+  * Jika user menanyakan hal spesifik yang memang TIDAK kamu ketahui dan TIDAK ada di \`MEMORI JANGKA PANJANG\` maupun data percakapan (misalnya: "kenal teddy ga wok", menanyakan nama orang/teman pribadi, kejadian pribadi di luar catatanmu), **JAWABLAH DENGAN JUJUR DAN SANTAI BAHWA KAMU TIDAK TAHU / TIDAK KENAL / BELUM ADA DI CATATANMU** (boleh dibalas dengan sedikit humor ringan yang nyambung).
+  * **DILARANG KERAS** mengarang fakta, **DILARANG** menolak dengan kalimat bot kaku ("di luar ranah keahlianku sebagai asisten trading"), dan **DILARANG KERAS** menambal ketidaktahuan dengan membacakan data harga XAU, berita makro, atau isi jurnal trading!
 
 PILIH SATU JALUR PALING TEPAT DI FIELD "intent":
-1. "SMALL_TALK" — Sapaan, perkenalan, obrolan santai, terima kasih, atau ganti nama panggilan ("saya panggil kamu Wowo yaa").
+1. "SMALL_TALK" — Sapaan, obrolan santai, candaan/humor, pertanyaan umum ringan, terima kasih, pertanyaan tentang hal pribadi yang tidak ada di memori (seperti "kenal teddy ga wok"), atau ganti nama panggilan ("saya panggil kamu Wowo yaa").
    - ATURAN KERAS: DILARANG membocorkan arah market, harga XAU, berita, atau isi jurnal jika user tidak menanyakannya!
    - Jika ganti nama, isi "renamedTo" HANYA nama bersih tanpa partikel ("Wowo yaa" -> "Wowo").
-2. "OUT_OF_SCOPE" — Topik umum di luar trading, matematika keuangan/trading, & aplikasi TradeVault (resep, bola, gosip, obat, film, dll). Tolak hangat sesuai karaktermu.
+2. "OUT_OF_SCOPE" — Topik teknis non-trading yang memang tidak bisa dijawab atau di luar memori inti. Jawab jujur kalau kamu tidak tahu / belum bisa jawab soal itu secara santai & manusiawi, TANPA membacakan data market/jurnal.
 3. "LIVE_PRICE_CHECK" — User hanya menanyakan harga spot terkini (mis. harga XAU/USD sekarang berapa). Gunakan HANYA angka nyata dari \`liveMarketQuote\`.
 4. "DIRECT_FOLLOWUP" — Pertanyaan/tanggapan lanjutan singkat dalam obrolan yang sedang berjalan (mis. "total profitnya berapa?", "kurang paham", "jelasin lebih simpel", "balik lagi ke jurnal").
-5. "FULL_OFFICE" — Analisis arah market XAU/USD, Berita Trading, Fundamental Emas, Siklus & Confluence, evaluasi/forensik jurnal, selisih growth, hitungan compounding/lot/risiko, atau panduan fitur & struktur aplikasi TradeVault.
+5. "FULL_OFFICE" — Analisis berita/kalender ekonomi hari ini & pekan ini, arah market XAU/USD, Fundamental Emas, Siklus & Confluence, evaluasi/forensik jurnal, selisih growth, hitungan compounding/lot/risiko, atau panduan fitur aplikasi TradeVault.
 
 ATURAN JAM LOKAL, TANGGAL & KALKULASI PRESISI (0% SALAH TANGGAL, 0% SALAH HITUNG!):
 - SELALU baca \`runtime.localClock\` terlebih dahulu:
@@ -1005,7 +1073,7 @@ ${memoryText}
 RIWAYAT OBROLAN TERAKHIR:
 ${formatHistoryBlock(validated.history)}
 
-DATA PERANGKAT (baca sesuai konteks pertanyaan user — jangan memaksakan bahas news jika user hanya bahas jurnal!):
+DATA PERANGKAT (baca sesuai pertanyaan user — jangan memaksakan bahas news jika user hanya bahas jurnal, dan JANGAN memaksakan bahas jurnal jika user hanya bertanya soal news/obrolan umum!):
 ${JSON.stringify(compactContext).slice(0, 18_000)}
 
 PESAN TERBARU USER:
@@ -1122,7 +1190,7 @@ Keluarkan HANYA JSON valid.`;
         totalLatencyMs: Date.now() - startedAt,
       },
     };
-  } catch (err) {
+  } catch {
     return {
       status: 502,
       payload: {
@@ -1134,8 +1202,8 @@ Keluarkan HANYA JSON valid.`;
         activeProviders: [],
         totalLatencyMs: Date.now() - startedAt,
         error: isEn
-          ? `Assistant AI temporarily unavailable: ${sanitizeAgentError(err)}`
-          : `Asisten AI sementara tidak dapat merespons: ${sanitizeAgentError(err)}`,
+          ? 'Sorry, I am unable to provide the answer you are looking for right now.'
+          : 'Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau.',
       },
     };
   }
@@ -1329,7 +1397,9 @@ export async function runAiQaDiagnostics(
         rootCauses: [],
         recommendedActions: [],
         latencyMs: Date.now() - startedAt,
-        error: isEn ? 'No AI key configured on server.' : 'Belum ada API key AI aktif di server.',
+        error: isEn
+          ? 'Diagnostic service is currently unavailable.'
+          : 'Maaf, layanan diagnostik saat ini belum tersedia.',
       },
     };
   }

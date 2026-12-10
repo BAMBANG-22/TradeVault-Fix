@@ -1,6 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
+import { trySetItemWithCacheEviction } from './storage';
 
 const CONFIG_STORAGE_KEY = 'tradevault_supabase_config';
 export const NATIVE_OAUTH_REDIRECT_URL = 'com.tradevault.journal.next://login-callback';
@@ -215,6 +216,253 @@ export function isSupabaseConfigured(): boolean {
   }
 }
 
+const AUTH_BACKUP_DB_NAME = 'vlo_auth_resilient_db_v1';
+const AUTH_BACKUP_STORE_NAME = 'auth_kv';
+const nodeMemoryAuthFallback = new Map<string, string>();
+
+export function getSupabaseAuthStorageKey(rawUrl?: string): string {
+  const cleanUrl = sanitizeSupabaseUrl(rawUrl || getSupabaseConfig().url || DEFAULT_DEPLOYED_SUPABASE_URL);
+  try {
+    const host = new URL(cleanUrl).hostname;
+    const projectRef = host.split('.')[0] || 'default';
+    return `sb-${projectRef}-auth-token`;
+  } catch {
+    return 'sb-vlo-auth-token';
+  }
+}
+
+function openAuthBackupDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(AUTH_BACKUP_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(AUTH_BACKUP_STORE_NAME)) {
+            db.createObjectStore(AUTH_BACKUP_STORE_NAME);
+          }
+        } catch {
+          // ignore store creation race
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbReadAuthItem(key: string): Promise<string | null> {
+  const db = await openAuthBackupDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(AUTH_BACKUP_STORE_NAME, 'readonly');
+      const store = tx.objectStore(AUTH_BACKUP_STORE_NAME);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        resolve(typeof req.result === 'string' ? req.result : null);
+      };
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => {
+        try {
+          db.close();
+        } catch {}
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {}
+      resolve(null);
+    }
+  });
+}
+
+async function idbWriteAuthItem(key: string, value: string): Promise<void> {
+  const db = await openAuthBackupDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(AUTH_BACKUP_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(AUTH_BACKUP_STORE_NAME);
+      store.put(value, key);
+      tx.oncomplete = () => {
+        try {
+          db.close();
+        } catch {}
+        resolve();
+      };
+      tx.onerror = () => {
+        try {
+          db.close();
+        } catch {}
+        resolve();
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {}
+      resolve();
+    }
+  });
+}
+
+async function idbDeleteAuthItem(key: string): Promise<void> {
+  const db = await openAuthBackupDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(AUTH_BACKUP_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(AUTH_BACKUP_STORE_NAME);
+      store.delete(key);
+      tx.oncomplete = () => {
+        try {
+          db.close();
+        } catch {}
+        resolve();
+      };
+      tx.onerror = () => {
+        try {
+          db.close();
+        } catch {}
+        resolve();
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {}
+      resolve();
+    }
+  });
+}
+
+function extractUserIdFromSerializedSession(serialized: string): string | null {
+  try {
+    const parsed = JSON.parse(serialized);
+    const uid = parsed?.user?.id;
+    return typeof uid === 'string' && uid.trim() !== '' ? uid.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseStoredAuthSessionPayload(raw: string | null): {
+  session: any;
+  user: any;
+  hasRefreshToken: boolean;
+} | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const user = parsed.user;
+    if (!user || typeof user !== 'object' || typeof user.id !== 'string' || !user.id.trim()) {
+      return null;
+    }
+    const hasRefreshToken =
+      typeof parsed.refresh_token === 'string' && parsed.refresh_token.trim().length > 0;
+    const hasAccessToken =
+      typeof parsed.access_token === 'string' && parsed.access_token.trim().length > 0;
+    if (!hasRefreshToken && !hasAccessToken) {
+      return null;
+    }
+    return {
+      session: parsed,
+      user,
+      hasRefreshToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function peekStoredSupabaseSessionSync(): {
+  session: any;
+  user: any;
+  hasRefreshToken: boolean;
+} | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const key = getSupabaseAuthStorageKey();
+    return parseStoredAuthSessionPayload(localStorage.getItem(key));
+  } catch {
+    return null;
+  }
+}
+
+export async function hydrateAuthStorageFromBackup(explicitKey?: string): Promise<string | null> {
+  const storageKey = explicitKey || getSupabaseAuthStorageKey();
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const existing = localStorage.getItem(storageKey);
+      if (existing) {
+        return existing;
+      }
+    } catch {
+      // ignore localStorage read failure and try IndexedDB backup
+    }
+  }
+
+  const backupValue = await idbReadAuthItem(storageKey);
+  if (backupValue && typeof localStorage !== 'undefined') {
+    const activeUid = extractUserIdFromSerializedSession(backupValue);
+    trySetItemWithCacheEviction(storageKey, backupValue, activeUid);
+  }
+  return backupValue;
+}
+
+export function createResilientAuthStorage() {
+  return {
+    async getItem(key: string): Promise<string | null> {
+      if (typeof localStorage !== 'undefined') {
+        try {
+          const val = localStorage.getItem(key);
+          if (val !== null) {
+            return val;
+          }
+        } catch {
+          // fallback to IndexedDB / in-memory backup
+        }
+      }
+
+      const idbVal = await idbReadAuthItem(key);
+      if (idbVal !== null) {
+        if (typeof localStorage !== 'undefined') {
+          const activeUid = extractUserIdFromSerializedSession(idbVal);
+          trySetItemWithCacheEviction(key, idbVal, activeUid);
+        }
+        return idbVal;
+      }
+
+      return nodeMemoryAuthFallback.get(key) ?? null;
+    },
+
+    async setItem(key: string, value: string): Promise<void> {
+      nodeMemoryAuthFallback.set(key, value);
+      if (typeof localStorage !== 'undefined') {
+        const activeUid = extractUserIdFromSerializedSession(value);
+        trySetItemWithCacheEviction(key, value, activeUid);
+      }
+      await idbWriteAuthItem(key, value);
+    },
+
+    async removeItem(key: string): Promise<void> {
+      nodeMemoryAuthFallback.delete(key);
+      if (typeof localStorage !== 'undefined') {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore localStorage removal errors
+        }
+      }
+      await idbDeleteAuthItem(key);
+    },
+  };
+}
+
 export function getSupabase(): SupabaseClient | null {
   const config = getSupabaseConfig();
   if (!config.url || !config.anonKey) {
@@ -230,6 +478,7 @@ export function getSupabase(): SupabaseClient | null {
   }
 
   try {
+    const storageKey = getSupabaseAuthStorageKey(cleanUrl);
     // Official Supabase JS client will automatically append /auth/v1 internally
     // Never pass /auth/v1 in cleanUrl!
     cachedClient = createClient(cleanUrl, cleanKey, {
@@ -238,6 +487,8 @@ export function getSupabase(): SupabaseClient | null {
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
+        storageKey,
+        storage: createResilientAuthStorage(),
       },
     });
     cachedConfigKey = keyString;
@@ -452,16 +703,181 @@ export async function handleNativeOAuthCallbackUrl(
 }
 
 /**
+ * Distinguishes permanent auth session invalidations (revoked/expired refresh token rejected by server)
+ * from transient network/offline cold-boot failures (AuthRetryableFetchError, timeouts, 5xx).
+ */
+export function isPermanentAuthSessionRejection(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as {
+    name?: unknown;
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+    error_description?: unknown;
+  };
+  const name = typeof err.name === 'string' ? err.name : '';
+  if (name === 'AuthRetryableFetchError') return false;
+
+  const status = typeof err.status === 'number' ? err.status : 0;
+  const code = typeof err.code === 'string' ? err.code.toLowerCase() : '';
+  const msg = `${typeof err.message === 'string' ? err.message : ''} ${
+    typeof err.error_description === 'string' ? err.error_description : ''
+  }`.toLowerCase();
+
+  if (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted')
+  ) {
+    return false;
+  }
+
+  if (
+    code === 'refresh_token_not_found' ||
+    code === 'invalid_refresh_token' ||
+    code === 'session_not_found' ||
+    code === 'session_expired' ||
+    code === 'bad_jwt' ||
+    code === 'user_not_found' ||
+    msg.includes('refresh_token_not_found') ||
+    msg.includes('invalid refresh token') ||
+    msg.includes('already used') ||
+    msg.includes('invalid_grant') ||
+    msg.includes('session_not_found') ||
+    msg.includes('user_not_found')
+  ) {
+    return true;
+  }
+
+  if ((status === 400 || status === 401 || status === 403) && name === 'AuthApiError') {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Gets the current active session
  */
 export async function getCurrentSession() {
   const client = getSupabase();
   if (!client) return { session: null, error: null };
   try {
+    await hydrateAuthStorageFromBackup();
     const { data, error } = await client.auth.getSession();
     return { session: data.session, error };
   } catch (err) {
     return { session: null, error: err };
+  }
+}
+
+/**
+ * Retrieves the active Supabase session while preserving valid stored sessions when offline
+ * or during mobile APK cold-boot network delays (AuthRetryableFetchError).
+ * Only falls back to signed-out when no stored refresh session remains or the server explicitly rejected the token.
+ */
+export async function getSessionWithOfflineRecovery(): Promise<{
+  session: any | null;
+  error: any;
+  isOfflineRecovered: boolean;
+}> {
+  const client = getSupabase();
+  if (!client) return { session: null, error: null, isOfflineRecovered: false };
+
+  const storageKey = getSupabaseAuthStorageKey();
+  await hydrateAuthStorageFromBackup(storageKey);
+
+  try {
+    const { data, error } = await client.auth.getSession();
+    if (data?.session?.user) {
+      // Ensure backup mirror holds the latest valid session JSON
+      try {
+        const serialized = JSON.stringify(data.session);
+        nodeMemoryAuthFallback.set(storageKey, serialized);
+        await idbWriteAuthItem(storageKey, serialized);
+      } catch {
+        // non-blocking mirror update
+      }
+      return { session: data.session, error: null, isOfflineRecovered: false };
+    }
+
+    if (!isPermanentAuthSessionRejection(error)) {
+      const rawLocal =
+        typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null;
+      const rawBackup = rawLocal ?? (await idbReadAuthItem(storageKey)) ?? nodeMemoryAuthFallback.get(storageKey) ?? null;
+      const stored = parseStoredAuthSessionPayload(rawBackup);
+      if (stored?.hasRefreshToken && stored.user?.id) {
+        return {
+          session: stored.session,
+          error,
+          isOfflineRecovered: true,
+        };
+      }
+    }
+
+    return { session: null, error, isOfflineRecovered: false };
+  } catch (err) {
+    if (!isPermanentAuthSessionRejection(err)) {
+      const rawLocal =
+        typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null;
+      const rawBackup = rawLocal ?? (await idbReadAuthItem(storageKey)) ?? nodeMemoryAuthFallback.get(storageKey) ?? null;
+      const stored = parseStoredAuthSessionPayload(rawBackup);
+      if (stored?.hasRefreshToken && stored.user?.id) {
+        return {
+          session: stored.session,
+          error: err,
+          isOfflineRecovered: true,
+        };
+      }
+    }
+    return { session: null, error: err, isOfflineRecovered: false };
+  }
+}
+
+/**
+ * Attempts to renew the Supabase session silently when connectivity returns or APK returns to foreground.
+ * Preserves local session cleanly if offline/transient error occurs.
+ */
+export async function refreshSessionWithRecovery(): Promise<{
+  session: any | null;
+  error: any;
+  isOfflineRecovered: boolean;
+}> {
+  const client = getSupabase();
+  if (!client) return { session: null, error: null, isOfflineRecovered: false };
+
+  const storageKey = getSupabaseAuthStorageKey();
+  const hydrated = await hydrateAuthStorageFromBackup(storageKey);
+  const rawStored =
+    (typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null) ??
+    hydrated ??
+    nodeMemoryAuthFallback.get(storageKey) ??
+    null;
+  const stored = parseStoredAuthSessionPayload(rawStored);
+
+  if (!stored?.hasRefreshToken) {
+    return getSessionWithOfflineRecovery();
+  }
+
+  try {
+    const { data, error } = await client.auth.refreshSession({
+      refresh_token: stored.session.refresh_token,
+    });
+    if (data?.session?.user) {
+      return { session: data.session, error: null, isOfflineRecovered: false };
+    }
+    if (!isPermanentAuthSessionRejection(error)) {
+      return { session: stored.session, error, isOfflineRecovered: true };
+    }
+    return { session: null, error, isOfflineRecovered: false };
+  } catch (err) {
+    if (!isPermanentAuthSessionRejection(err)) {
+      return { session: stored.session, error: err, isOfflineRecovered: true };
+    }
+    return { session: null, error: err, isOfflineRecovered: false };
   }
 }
 
@@ -480,15 +896,32 @@ export async function getCurrentUser() {
 }
 
 /**
- * Signs out the current user safely
+ * Signs out the current user safely on this device only (scope: 'local')
+ * so sessions on other devices remain active, and clears resilient storage mirrors.
  */
 export async function signOutUser(): Promise<{ success: boolean; error: any }> {
+  const storageKey = getSupabaseAuthStorageKey();
+  const clearMirrors = async () => {
+    nodeMemoryAuthFallback.delete(storageKey);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {}
+    }
+    await idbDeleteAuthItem(storageKey);
+  };
+
   const client = getSupabase();
-  if (!client) return { success: true, error: null };
+  if (!client) {
+    await clearMirrors();
+    return { success: true, error: null };
+  }
   try {
-    const { error } = await client.auth.signOut();
+    const { error } = await client.auth.signOut({ scope: 'local' });
+    await clearMirrors();
     return { success: !error, error };
   } catch (err) {
+    await clearMirrors();
     return { success: false, error: err };
   }
 }

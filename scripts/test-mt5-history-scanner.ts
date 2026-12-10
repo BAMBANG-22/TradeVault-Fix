@@ -77,7 +77,7 @@ assert.equal(ocrRows[0].commission, 0.7);
 assert.equal(ocrRows[0].ticketId, '88392011');
 assert.equal(ocrRows[0].closeType, 'TP');
 assert.equal(ocrRows[0].netProfit, 105.0);
-assert.equal(ocrRows[0].closeDateTime, '2026-11-18T14:32');
+assert.equal(ocrRows[0].closeDateTime, '2026-11-18T14:32:10');
 assert.equal(ocrRows[0].ocrSignRecovered, false);
 
 assert.equal(ocrRows[1].instrument, 'EURUSD');
@@ -112,7 +112,7 @@ assert.equal(variantRows.length, 3, 'Should parse OCR arrow variants, punctuatio
 assert.equal(variantRows[0].instrument, 'US30');
 assert.equal(variantRows[0].entryPrice, 44250);
 assert.equal(variantRows[0].exitPrice, 44150);
-assert.equal(variantRows[1].closeDateTime, '2026-11-20T11:45', 'Should prefer close timestamp when open & close timestamps appear');
+assert.equal(variantRows[1].closeDateTime, '2026-11-20T11:45:22', 'Should prefer close timestamp when open & close timestamps appear');
 assert.equal(variantRows[1].exitPrice, 2652);
 assert.equal(variantRows[2].instrument, 'GBPUSD');
 assert.equal(variantRows[2].entryPrice, 1.265);
@@ -274,6 +274,69 @@ assert.equal(adjacentCommRows.length, 1);
 assert.equal(adjacentCommRows[0].commission, 0.7);
 assert.equal(adjacentCommRows[0].netProfit, 105.0);
 
+// 5c. Micro-delta 1<->7 single-digit OCR swap audit (e.g., 2.10 read as 2.70 or -2.10 read as -2.70)
+const digitSwapPositiveAudit = auditMt5HistoryCandidate({
+  instrument: 'XAUUSD',
+  position: 'BUY',
+  lotSize: 0.01,
+  entryPrice: 2640.0,
+  exitPrice: 2642.1, // Expected = +2.10
+  netProfit: 2.7, // Misread '1' as '7'
+});
+assert.equal(digitSwapPositiveAudit.status, 'WARNING');
+const swapIssuePos = digitSwapPositiveAudit.issues.find(
+  (i) => i.code === 'MAGNITUDE_MISMATCH' && i.suggestedNetProfit === 2.1
+);
+assert.ok(swapIssuePos, 'Should detect 2.70 vs 2.10 (1 <-> 7) OCR swap and suggest 2.10');
+
+const digitSwapNegativeAudit = auditMt5HistoryCandidate({
+  instrument: 'XAUUSD',
+  position: 'SELL',
+  lotSize: 0.01,
+  entryPrice: 2640.0,
+  exitPrice: 2642.1, // Expected = -2.10
+  netProfit: -2.7, // Misread '1' as '7'
+});
+assert.equal(digitSwapNegativeAudit.status, 'WARNING');
+assert.ok(
+  digitSwapNegativeAudit.issues.some((i) => i.suggestedNetProfit === -2.1),
+  'Should detect negative -2.70 vs -2.10 OCR swap and suggest -2.10'
+);
+
+const cleanSmallTradeAudit = auditMt5HistoryCandidate({
+  instrument: 'XAUUSD',
+  position: 'BUY',
+  lotSize: 0.01,
+  entryPrice: 2640.0,
+  exitPrice: 2642.1,
+  netProfit: 2.1,
+});
+assert.equal(cleanSmallTradeAudit.status, 'OK', 'Accurate $2.10 small trade must pass without false positives');
+
+// 5d. Lookalike numeric noise cleanup (l/I/Q/D/S/Z) & 1-decimal lot fallback
+const noisyOcrRows = parseMt5HistoryRowsFromOcrText(`
+XAUUSD, buy O.1
+2640.00 -> 2642.10
+l.20 + Q.90
+`);
+assert.equal(noisyOcrRows.length, 1);
+assert.equal(noisyOcrRows[0].lotSize, 0.1);
+assert.equal(noisyOcrRows[0].entryPrice, 2640);
+assert.equal(noisyOcrRows[0].exitPrice, 2642.1);
+
+const lookalikeDigitsRows = parseMt5HistoryRowsFromOcrText(`
+XAUUSD, buy 0.01
+2640.00 -> 2642.10
+2.10
+EURUSD, sell 0.05
+1.08S00 -> 1.08Z00
+15.00
+`);
+assert.equal(lookalikeDigitsRows.length, 2);
+assert.equal(lookalikeDigitsRows[0].netProfit, 2.1);
+assert.equal(lookalikeDigitsRows[1].entryPrice, 1.085);
+assert.equal(lookalikeDigitsRows[1].exitPrice, 1.082);
+
 // 6. Duplicate detection, live recheck & batch deduplication + trade builder
 const existingTrade: Trade = {
   id: 'MT5-99001122',
@@ -349,7 +412,8 @@ const deduped = deduplicateBatchMt5Candidates([
   { ...baseCand, tempId: 'c', ticketId: null, entryPrice: 2642.0 },
   { ...baseCand, tempId: 'd', ticketId: null, entryPrice: 2642.0 },
 ]);
-assert.equal(deduped.length, 2, 'Should deduplicate both by ticketId and by fingerprint');
+assert.equal(deduped.length, 4, 'Non-destructive reconciler preserves all visible rows without silently deleting tap-tap entries');
+assert.equal(deduped[1].isDuplicate, true, 'Duplicate ticket across batch should be flagged');
 
 const usedIds = new Set<string>(['mt5-99001122']);
 const builtTrade = buildClosedTradeFromMt5Candidate(
@@ -513,6 +577,23 @@ async function runOfflineOcrEndToEndChecks() {
   );
   assert.equal(cachedRes.cacheHitsCount, 1);
   assert.equal(cachedRes.perImageOutcomes[0]?.scanEngine, 'cache');
+
+  // Verify digit-whitelist single-line OCR reads both '2.10' and '2.70' cleanly without 1<->7 swap
+  const crop210 = renderLinesToWhitePngDataUrl(['2.10']);
+  const ocr210 = await runOfflineTesseractOcr(Buffer.from(crop210.split(',')[1], 'base64'), {
+    psm: '7',
+    charWhitelist: '0123456789.,+-',
+    disableDictionary: true,
+  });
+  assert.equal(ocr210.fullText.trim(), '2.10', `Expected '2.10', got '${ocr210.fullText.trim()}'`);
+
+  const crop270 = renderLinesToWhitePngDataUrl(['2.70']);
+  const ocr270 = await runOfflineTesseractOcr(Buffer.from(crop270.split(',')[1], 'base64'), {
+    psm: '7',
+    charWhitelist: '0123456789.,+-',
+    disableDictionary: true,
+  });
+  assert.equal(ocr270.fullText.trim(), '2.70', `Expected '2.70', got '${ocr270.fullText.trim()}'`);
 
   await terminateOfflineTesseractWorker();
   clearMt5HistoryScanCache();

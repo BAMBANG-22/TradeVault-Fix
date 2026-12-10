@@ -6,7 +6,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, startTransition, Suspense, lazy, Component, ErrorInfo, ReactNode } from 'react';
 import { Check, AlertCircle, X } from 'lucide-react';
 import { Trade, PlaybookSetup } from './types/trade';
-import { AppSettings } from './types/settings';
+import { AppSettings, CapitalTransactionType } from './types/settings';
 import {
   loadStoredTrades,
   saveStoredTrades,
@@ -17,13 +17,17 @@ import {
   removeTradesListFromLatestList,
 } from './utils/storage';
 import { calculatePerformance } from './utils/calculations';
+import { calculateCapitalGrowthBreakdown } from './utils/currencyRate';
 import { DEMO_TRADES, isDemoTrade } from './utils/demoData';
 import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import {
   getSupabase,
-  getCurrentSession,
   getCurrentUser,
+  peekStoredSupabaseSessionSync,
+  getSessionWithOfflineRecovery,
+  refreshSessionWithRecovery,
+  isPermanentAuthSessionRejection,
   isSupabaseConfigured,
   handleNativeOAuthCallbackUrl,
   translateAuthError,
@@ -80,6 +84,7 @@ import { SplashScreen } from './components/layout/SplashScreen';
 import { OfflineIndicator } from './components/layout/PWAInstallButton';
 import { QuickCommandModal } from './components/layout/QuickCommandModal';
 import { AccountSwitcherModal } from './components/layout/AccountSwitcherModal';
+import { CapitalCashflowModal } from './components/settings/CapitalCashflowModal';
 
 // Views (Core primary views eagerly loaded; heavy secondary views code-split via React.lazy)
 import { DashboardView } from './components/dashboard/DashboardView';
@@ -275,9 +280,16 @@ export default function App() {
   }, []);
   const { isEn, tr } = useLanguage();
 
+  // Synchronously peek locally persisted cloud session before first render so APK restarts never flash DEMO/Guest mode
+  const [initialPeekedSession] = useState(() => peekStoredSupabaseSessionSync());
+
   // Primary state backed by localStorage with live Supabase synchronization
-  const [trades, setTrades] = useState<Trade[]>(() => loadStoredTrades(null));
-  const [settings, setSettings] = useState<AppSettings>(() => loadStoredSettings());
+  const [trades, setTrades] = useState<Trade[]>(() =>
+    loadStoredTrades(initialPeekedSession?.user?.id || null)
+  );
+  const [settings, setSettings] = useState<AppSettings>(() =>
+    loadStoredSettings(initialPeekedSession?.user?.id || null)
+  );
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [visitedTabs, setVisitedTabs] = useState<Record<string, boolean>>({
     dashboard: true,
@@ -287,13 +299,19 @@ export default function App() {
   // Cloud Auth & Onboarding States
   const GUEST_MODE_STORAGE_KEY = 'vlo_guest_mode_v1';
   const DEV_MODE_SESSION_KEY = 'vlo_dev_mode';
-  const [currentUser, setCurrentUser] = useState<any | null>(null);
+  const [currentUser, setCurrentUser] = useState<any | null>(
+    () => initialPeekedSession?.user || null
+  );
+  const [isAuthChecking, setIsAuthChecking] = useState<boolean>(true);
+  const needsSessionRefreshRef = useRef<boolean>(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
   const [isAccountModalOpen, setIsAccountModalOpen] = useState<boolean>(false);
   const [isSupabaseConfigOpen, setIsSupabaseConfigOpen] = useState<boolean>(false);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
   const [cloudLoadError, setCloudLoadError] = useState<string | null>(null);
-  const [dataSource, setDataSource] = useState<'cloud' | 'local_fallback' | 'local'>('local');
+  const [dataSource, setDataSource] = useState<'cloud' | 'local_fallback' | 'local'>(() =>
+    initialPeekedSession?.user?.id ? 'local_fallback' : 'local'
+  );
   const isFlushingOfflineQueueRef = useRef<boolean>(false);
   const [shouldPromptOnboarding, setShouldPromptOnboarding] = useState<boolean>(false);
   const [isDeveloperMode, setIsDeveloperMode] = useState<boolean>(() => {
@@ -328,6 +346,10 @@ export default function App() {
   const [selectedPlaybookForTrade, setSelectedPlaybookForTrade] = useState<PlaybookSetup | null>(null);
   const [isQuickCommandOpen, setIsQuickCommandOpen] = useState<boolean>(false);
   const [isAccountSwitcherOpen, setIsAccountSwitcherOpen] = useState<boolean>(false);
+  const [cashflowModalState, setCashflowModalState] = useState<{
+    isOpen: boolean;
+    mode: CapitalTransactionType;
+  }>({ isOpen: false, mode: 'DEPOSIT' });
   const [isPlaybookModalOpen, setIsPlaybookModalOpen] = useState<boolean>(false);
   const [tradeForDetail, setTradeForDetail] = useState<Trade | null>(null);
   const [tradeForDelete, setTradeForDelete] = useState<Trade | null>(null);
@@ -530,6 +552,10 @@ export default function App() {
         }
         return;
       }
+      if (cashflowModalState.isOpen) {
+        setCashflowModalState((prev) => ({ ...prev, isOpen: false }));
+        return;
+      }
       if (isMobileMenuOpen) {
         setIsMobileMenuOpen(false);
         return;
@@ -568,6 +594,7 @@ export default function App() {
     isAccountModalOpen,
     isAuthModalOpen,
     isAddTradeModalOpen,
+    cashflowModalState.isOpen,
     isMobileMenuOpen,
     handleNavigateTab,
   ]);
@@ -596,31 +623,41 @@ export default function App() {
     setIsClearDemoModalOpen(false);
   };
 
-  // Session Recovery & Auth Listener
+  // Session Recovery & Auth Listener (offline/APK resilient)
   useEffect(() => {
     let isMounted = true;
 
-    // 1. Initial check for persistent session on page load/refresh
-    getCurrentSession().then(({ session }) => {
+    // 1. Initial check & IndexedDB backup recovery for persistent session across app restarts
+    getSessionWithOfflineRecovery().then(({ session, error, isOfflineRecovered }) => {
       if (!isMounted) return;
+      setIsAuthChecking(false);
+
       if (session?.user) {
         authGenerationRef.current++;
-        setCurrentUser(session.user);
+        needsSessionRefreshRef.current = isOfflineRecovered;
+        setCurrentUser((prev: any) => (prev?.id === session.user.id && isOfflineRecovered ? prev : session.user));
+        setShouldPromptOnboarding(false);
+        setIsAuthModalOpen(false);
         try {
           localStorage.removeItem(GUEST_MODE_STORAGE_KEY);
         } catch {}
-      } else if (isSupabaseConfigured()) {
-        let skippedOnboarding = false;
-        try {
-          skippedOnboarding = localStorage.getItem(GUEST_MODE_STORAGE_KEY) === '1';
-        } catch {}
-        if (!skippedOnboarding) {
-          setShouldPromptOnboarding(true);
+      } else {
+        if (isPermanentAuthSessionRejection(error)) {
+          setCurrentUser(null);
+        }
+        if (isSupabaseConfigured()) {
+          let skippedOnboarding = false;
+          try {
+            skippedOnboarding = localStorage.getItem(GUEST_MODE_STORAGE_KEY) === '1';
+          } catch {}
+          if (!skippedOnboarding) {
+            setShouldPromptOnboarding(true);
+          }
         }
       }
     });
 
-    // 2. Listen to Supabase auth state changes (sign in, sign out, token refresh)
+    // 2. Listen to Supabase auth state changes (initial session, sign in, sign out, token refresh)
     const client = getSupabase();
     if (client) {
       const {
@@ -628,15 +665,23 @@ export default function App() {
       } = client.auth.onAuthStateChange((event, session) => {
         if (!isMounted) return;
         authGenerationRef.current++;
-        if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-          setCurrentUser(session?.user || null);
+        if (
+          event === 'INITIAL_SESSION' ||
+          event === 'SIGNED_IN' ||
+          event === 'TOKEN_REFRESHED' ||
+          event === 'USER_UPDATED'
+        ) {
+          // Never overwrite an offline-recovered user with null when INITIAL_SESSION/TOKEN_REFRESHED fails due to offline cold boot
           if (session?.user) {
+            needsSessionRefreshRef.current = false;
+            setCurrentUser(session.user);
             setShouldPromptOnboarding(false);
             try {
               localStorage.removeItem(GUEST_MODE_STORAGE_KEY);
             } catch {}
           }
         } else if (event === 'SIGNED_OUT') {
+          needsSessionRefreshRef.current = false;
           resetTransientModalsAndCaches();
           previousUserIdRef.current = null;
           setCurrentUser(null);
@@ -877,21 +922,56 @@ export default function App() {
     [uploadQueuedTradeScreenshots, tr]
   );
 
-  // Automatically flush queued offline mutations when device regains internet connectivity
+  // Automatically refresh session & flush queued offline mutations when device regains connectivity or resumes to foreground
   useEffect(() => {
     const activeUserId = currentUser?.id;
     if (!activeUserId || typeof window === 'undefined') return;
 
-    const handleBackOnline = () => {
+    let isDisposed = false;
+
+    const handleSessionAndQueueRecovery = async () => {
+      if (!isBrowserOnline()) return;
+      if (needsSessionRefreshRef.current) {
+        const refreshed = await refreshSessionWithRecovery();
+        if (isDisposed) return;
+        if (refreshed.session?.user && !refreshed.isOfflineRecovered) {
+          needsSessionRefreshRef.current = false;
+          setCurrentUser(refreshed.session.user);
+        } else if (!refreshed.session && isPermanentAuthSessionRejection(refreshed.error)) {
+          needsSessionRefreshRef.current = false;
+          setCurrentUser(null);
+          return;
+        }
+      }
       const queued = loadOfflineSyncQueue(activeUserId);
       if (queued.length > 0) {
         flushOfflineSyncQueue(activeUserId);
       }
     };
 
-    window.addEventListener('online', handleBackOnline);
+    window.addEventListener('online', handleSessionAndQueueRecovery);
+
+    let appStateHandle: { remove: () => Promise<void> } | null = null;
+    if (Capacitor.isNativePlatform()) {
+      CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive && !isDisposed) {
+          void handleSessionAndQueueRecovery();
+        }
+      }).then((handle) => {
+        if (isDisposed) {
+          void handle.remove();
+        } else {
+          appStateHandle = handle;
+        }
+      });
+    }
+
     return () => {
-      window.removeEventListener('online', handleBackOnline);
+      isDisposed = true;
+      window.removeEventListener('online', handleSessionAndQueueRecovery);
+      if (appStateHandle) {
+        void appStateHandle.remove();
+      }
     };
   }, [currentUser?.id, flushOfflineSyncQueue]);
 
@@ -943,6 +1023,20 @@ export default function App() {
     setCloudLoadError(null);
 
     const runInitialCloudSync = async () => {
+      if (needsSessionRefreshRef.current) {
+        const refreshed = await refreshSessionWithRecovery();
+        if (!isCurrent) return;
+        if (refreshed.session?.user && !refreshed.isOfflineRecovered) {
+          needsSessionRefreshRef.current = false;
+          setCurrentUser(refreshed.session.user);
+        } else if (!refreshed.session && isPermanentAuthSessionRejection(refreshed.error)) {
+          needsSessionRefreshRef.current = false;
+          setIsCloudSyncing(false);
+          setCurrentUser(null);
+          return;
+        }
+      }
+
       if (initialPendingQueue.length > 0) {
         await flushOfflineSyncQueue(activeUserId, { silent: true });
       }
@@ -1075,12 +1169,12 @@ export default function App() {
     };
   }, [clearToastTimers]);
 
-  // First-launch public onboarding prompt after splash finishes (only if cloud is active and user has not chosen local mode)
+  // First-launch public onboarding prompt after splash & session check finish (only if cloud is active and user has not chosen local mode)
   useEffect(() => {
-    if (!isWorkspaceReady || !shouldPromptOnboarding || currentUser) return;
+    if (!isWorkspaceReady || isAuthChecking || !shouldPromptOnboarding || currentUser) return;
     setShouldPromptOnboarding(false);
     setIsAuthModalOpen(true);
-  }, [isWorkspaceReady, shouldPromptOnboarding, currentUser]);
+  }, [isWorkspaceReady, isAuthChecking, shouldPromptOnboarding, currentUser]);
 
   // Handle web OAuth error redirect parameters and native Android APK deep-link OAuth callbacks
   useEffect(() => {
@@ -1191,7 +1285,12 @@ export default function App() {
     () => calculatePerformance(scopedTrades, scopedSettings),
     [scopedTrades, scopedSettings]
   );
-  const currentEquity = metrics.currentEquity;
+  const capitalBreakdown = useMemo(
+    () => calculateCapitalGrowthBreakdown(scopedSettings, metrics.totalNetProfit),
+    [scopedSettings, metrics.totalNetProfit]
+  );
+  // Real active broker equity = Starting Capital + Deposits - Withdrawals + Net Trading Profit
+  const currentEquity = capitalBreakdown.currentBalance;
 
   // Global keyboard shortcuts: Cmd/Ctrl+K (Quick Command), N (New Trade), / (Search Trades), Esc
   useEffect(() => {
@@ -1213,6 +1312,10 @@ export default function App() {
         }
         if (isPlaybookModalOpen) {
           setIsPlaybookModalOpen(false);
+          return;
+        }
+        if (cashflowModalState.isOpen) {
+          setCashflowModalState((prev) => ({ ...prev, isOpen: false }));
           return;
         }
         return;
@@ -2771,7 +2874,6 @@ export default function App() {
             setIsAddTradeModalOpen(true);
           }}
           tradesCount={scopedTrades.length}
-          currentEquity={currentEquity}
           settings={scopedSettings}
           onOpenLocalInfo={() => setIsLocalInfoModalOpen(true)}
           onOpenBackupModal={() => setIsBackupModalOpen(true)}
@@ -2780,6 +2882,7 @@ export default function App() {
           onOpenAccount={() => setIsAccountModalOpen(true)}
           onOpenAccountSwitcher={() => setIsAccountSwitcherOpen(true)}
           onOpenQuickCommand={() => setIsQuickCommandOpen(true)}
+          onOpenCashflow={(mode) => setCashflowModalState({ isOpen: true, mode })}
         />
 
         {/* Main Content Area */}
@@ -3093,7 +3196,6 @@ export default function App() {
         isOpen={isMobileMenuOpen}
         onClose={() => setIsMobileMenuOpen(false)}
         tradesCount={scopedTrades.length}
-        currentEquity={currentEquity}
         settings={scopedSettings}
         onOpenLocalInfo={() => setIsLocalInfoModalOpen(true)}
         onOpenBackupModal={() => setIsBackupModalOpen(true)}
@@ -3101,6 +3203,7 @@ export default function App() {
         onOpenAuth={() => setIsAuthModalOpen(true)}
         onOpenAccount={() => setIsAccountModalOpen(true)}
         onOpenAccountSwitcher={() => setIsAccountSwitcherOpen(true)}
+        onOpenCashflow={(mode) => setCashflowModalState({ isOpen: true, mode })}
       />
 
       {/* Add / Edit Trade Popup Form Modal */}
@@ -3283,6 +3386,17 @@ export default function App() {
         onClose={() => setIsAccountSwitcherOpen(false)}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
+      />
+
+      {/* Deposit & Withdrawal Ledger Modal */}
+      <CapitalCashflowModal
+        isOpen={cashflowModalState.isOpen}
+        onClose={() => setCashflowModalState((prev) => ({ ...prev, isOpen: false }))}
+        initialMode={cashflowModalState.mode}
+        settings={settings}
+        trades={trades}
+        onSaveSettings={handleUpdateSettings}
+        onNotify={(msg, type) => showToast(msg, type)}
       />
 
       {/* A+ Setup Playbook Library Modal */}

@@ -1,5 +1,5 @@
 import { Trade } from '../types/trade';
-import { AppSettings, DEFAULT_SETTINGS } from '../types/settings';
+import { AppSettings, CapitalTransaction, DEFAULT_SETTINGS } from '../types/settings';
 import { DEMO_TRADES } from './demoData';
 import {
   decodeLifecycleMetaFromExecutionNotes,
@@ -33,7 +33,7 @@ const EXPENDABLE_MACRO_AND_CACHE_KEYS: readonly string[] = [
   'vlo_app_notifications_v1',
 ];
 
-function isQuotaExceededError(error: unknown): boolean {
+export function isQuotaExceededError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const err = error as { name?: unknown; code?: unknown; message?: unknown };
   const name = typeof err.name === 'string' ? err.name : '';
@@ -80,7 +80,7 @@ function removeStorageKeys(keys: string[]): number {
  * Stages eviction of strictly rebuildable caches when localStorage throws QuotaExceededError.
  * Never removes active user trades, guest trades, settings, auth sessions (sb-*), or offline sync queues.
  */
-function trySetItemWithCacheEviction(
+export function trySetItemWithCacheEviction(
   targetKey: string,
   serializedValue: string,
   activeUserId?: string | null
@@ -443,6 +443,25 @@ export function mergeWithExistingSettings(
   }
   if (Array.isArray(incomingSettings.playbooks)) {
     result.playbooks = incomingSettings.playbooks;
+  }
+  if (Array.isArray(incomingSettings.capitalTransactions)) {
+    result.capitalTransactions = incomingSettings.capitalTransactions
+      .filter(
+        (tx): tx is CapitalTransaction =>
+          Boolean(tx) &&
+          typeof tx.id === 'string' &&
+          tx.id.trim() !== '' &&
+          (tx.type === 'DEPOSIT' || tx.type === 'WITHDRAWAL') &&
+          typeof tx.amount === 'number' &&
+          Number.isFinite(tx.amount) &&
+          tx.amount > 0 &&
+          typeof tx.dateTime === 'string' &&
+          tx.dateTime.trim() !== ''
+      )
+      .map((tx) => ({
+        ...tx,
+        amount: Math.round((tx.amount + Number.EPSILON) * 100) / 100,
+      }));
   }
   if (typeof incomingSettings.dailyLossAlertEnabled === 'boolean') {
     result.dailyLossAlertEnabled = incomingSettings.dailyLossAlertEnabled;

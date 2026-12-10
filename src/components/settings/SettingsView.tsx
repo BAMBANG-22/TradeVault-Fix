@@ -1261,13 +1261,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] block">
                   {tr('Penyesuaian Modal (Deposit & WD)', 'Capital Adjustments (Deposit & WD)')}
                 </span>
-                <span className="text-[11px] text-[#526071] dark:text-[#929BA9] block mt-0.5 break-words">
-                  <span className="font-mono-numbers tabular-nums text-[#059669] dark:text-[#00A878]">
-                    +{formatCurrency(settings.totalDeposits ?? 0, settings)}
+                <span className="text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] block mt-0.5 break-words">
+                  <span className="text-[#059669] dark:text-[#00A878]">
+                    +{formatCurrency(scopedSettings.totalDeposits ?? 0, scopedSettings)}
                   </span>{' '}
                   ·{' '}
-                  <span className="font-mono-numbers tabular-nums text-[#E11D48] dark:text-[#E05260]">
-                    -{formatCurrency(settings.totalWithdrawals ?? 0, settings)}
+                  <span className="text-[#E11D48] dark:text-[#E05260]">
+                    -{formatCurrency(scopedSettings.totalWithdrawals ?? 0, scopedSettings)}
                   </span>
                 </span>
               </div>

@@ -23,7 +23,7 @@ import {
   Command,
   MessageSquareText,
 } from 'lucide-react';
-import { AppSettings } from '../../types/settings';
+import { AppSettings, CapitalTransactionType } from '../../types/settings';
 import { useTheme } from '../../utils/theme';
 import { useLanguage } from '../../utils/language';
 import { getUserAvatarUrl } from '../../utils/supabaseClient';
@@ -31,12 +31,12 @@ import { resolveConfiguredAccounts } from '../../utils/journalExtras';
 import { APP_VERSION } from '../../config/appVersion';
 import { BrandLogo } from './BrandLogo';
 import { PWAInstallButton } from './PWAInstallButton';
+import { MenuCashflowEquityHeader } from './MenuCashflowEquityHeader';
 
 interface SidebarProps {
   activeTab: string;
   onNavigate: (tab: string) => void;
   tradesCount: number;
-  currentEquity: number;
   settings: AppSettings;
   onOpenLocalInfo: () => void;
   onOpenBackupModal: () => void;
@@ -46,6 +46,7 @@ interface SidebarProps {
   onAddTrade?: () => void;
   onOpenAccountSwitcher?: () => void;
   onOpenQuickCommand?: () => void;
+  onOpenCashflow?: (mode: CapitalTransactionType) => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -57,6 +58,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenAccount,
   onOpenAccountSwitcher,
   onOpenQuickCommand,
+  onOpenCashflow,
 }) => {
   const { isDark, toggleTheme } = useTheme();
   const { isEn, tr } = useLanguage();
@@ -194,6 +196,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           )}
         </div>
+
+        {/* 2B. Deposit & Withdraw Fluid Selector (di atas Menu Utama) */}
+        {onOpenCashflow && (
+          <MenuCashflowEquityHeader
+            testIdPrefix="sidebar"
+            onSelectCashflow={(mode) => onOpenCashflow(mode)}
+          />
+        )}
 
         {/* 3. Menu Utama (4 Tampilan Utama) */}
         <div

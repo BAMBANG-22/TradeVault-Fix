@@ -45,11 +45,13 @@ import {
   OfflineOcrLine,
   OfflineOcrWordBox,
   PrecisionOcrVariantMode,
+  extractRightAxisDigitStripOcr,
   getRuntimePlatformSnapshot,
-  preparePrecisionOcrVariant,
   preparePrecisionOcrVariantWithTelemetry,
   prewarmOfflineTesseractWorker,
+  reconstructStructuredLinesFromWords,
   recordMt5OcrScanDiagnostic,
+  refineMt5OcrNumericWordsFromImage,
   runOfflineTesseractOcr,
 } from './offlineMt5Ocr';
 import { getAppBuildIdentity, OCR_PIPELINE_VERSION } from '../config/appVersion';
@@ -1977,12 +1979,57 @@ export async function scanTradeScreenshotOrUrl(inputSource: string): Promise<Ext
   let ocr: OcrExtractionResult = await parallelOcrSpacePromise;
   if (dataUrlToAnalyze && !ocr.fullText.trim()) {
     try {
-      const precisionDataUrl = await preparePrecisionOcrVariant(dataUrlToAnalyze, 'chromatic_sharp');
-      const localOcr = await runOfflineTesseractOcr(precisionDataUrl, { psm: '11' });
+      const [precisionVariant, rightStripOcr] = await Promise.all([
+        preparePrecisionOcrVariantWithTelemetry(dataUrlToAnalyze, 'chromatic_sharp'),
+        extractRightAxisDigitStripOcr(dataUrlToAnalyze),
+      ]);
+      const localOcr = await runOfflineTesseractOcr(precisionVariant.dataUrl, { psm: '11' });
+      const scale = precisionVariant.telemetry?.scaleApplied || 1;
+      const pad = precisionVariant.telemetry?.paddingPx || 0;
+      const mappedWords: OcrWordBox[] = localOcr.words.map((w) => {
+        const left = (w.left - pad) / scale;
+        const top = (w.top - pad) / scale;
+        const width = w.width / scale;
+        const height = w.height / scale;
+        return {
+          text: w.text,
+          left,
+          top,
+          width,
+          height,
+          centerX: left + width / 2,
+          centerY: top + height / 2,
+        };
+      });
+      // Replace blurry full-frame right-axis numbers with high-res digit-whitelist strip words when available
+      const stripWords: OcrWordBox[] = rightStripOcr
+        ? rightStripOcr.words.map((w) => ({
+            text: w.text,
+            left: w.left,
+            top: w.top,
+            width: w.width,
+            height: w.height,
+            centerX: w.centerX,
+            centerY: w.centerY,
+          }))
+        : [];
+      const stripThresholdX =
+        canvasGeom.imageWidth > 0 ? canvasGeom.imageWidth * 0.72 : Infinity;
+      const mergedWords: OcrWordBox[] =
+        stripWords.length > 0
+          ? [
+              ...mappedWords.filter((w) => w.centerX < stripThresholdX),
+              ...stripWords,
+            ]
+          : mappedWords;
+      const mergedLines = reconstructStructuredLinesFromWords(mergedWords);
       ocr = {
-        fullText: localOcr.fullText,
-        lines: localOcr.lines,
-        words: localOcr.words,
+        fullText:
+          mergedLines.length > 0
+            ? mergedLines.map((l) => l.text).join('\n')
+            : localOcr.fullText,
+        lines: mergedLines.length > 0 ? mergedLines : localOcr.lines,
+        words: mergedWords.length > 0 ? mergedWords : localOcr.words,
       };
     } catch {
       // Keep empty OCR and allow canvas hints / URL metadata fallback if present
@@ -2225,7 +2272,7 @@ export const prepareCrispMt5Screenshot = (
   file: File | Blob,
   maxWidth = 1600,
   maxHeight = 4800,
-  quality = 0.92
+  quality = 0.95
 ): Promise<string> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -2241,7 +2288,18 @@ export const prepareCrispMt5Screenshot = (
       img.onload = () => {
         let width = img.width;
         let height = img.height;
-        if (width > maxWidth || height > maxHeight) {
+        const needsResize = width > maxWidth || height > maxHeight;
+        // Preserve lossless PNG/WebP originals verbatim when within resolution & payload bounds
+        if (
+          !needsResize &&
+          (originalDataUrl.startsWith('data:image/png') ||
+            originalDataUrl.startsWith('data:image/webp')) &&
+          originalDataUrl.length < 4_200_000
+        ) {
+          resolve(originalDataUrl);
+          return;
+        }
+        if (needsResize) {
           if (width / maxWidth > height / maxHeight) {
             height = Math.round((height * maxWidth) / width);
             width = maxWidth;
@@ -2257,8 +2315,10 @@ export const prepareCrispMt5Screenshot = (
         if (ctx) {
           ctx.fillStyle = '#0f172a';
           ctx.fillRect(0, 0, width, height);
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
+          ctx.imageSmoothingEnabled = needsResize;
+          if (needsResize) {
+            ctx.imageSmoothingQuality = 'high';
+          }
           ctx.drawImage(img, 0, 0, width, height);
           let outUrl = canvas.toDataURL('image/webp', quality);
           if (!outUrl.startsWith('data:image/webp')) {
@@ -2633,8 +2693,8 @@ export function auditMt5HistoryCandidate(
       }
     }
 
-    // 3. Broker-Safe Magnitude Audit (catches 10x lot or decimal shifts)
-    if (lot > 0 && Math.abs(priceDiff) >= minDirectionalMove && Math.abs(reportedGross) >= 2.0) {
+    // 3. Broker-Safe Magnitude & Single-Digit OCR Confusion Audit (catches 1<->7, 3<->8, 5<->6, 0<->8, or 10x decimal shifts)
+    if (lot > 0 && Math.abs(priceDiff) >= minDirectionalMove && Math.abs(reportedGross) >= 0.4) {
       let contractCandidates: number[] = [];
       if (cleanInst === 'XAUUSD') {
         contractCandidates = [100, 10, 1];
@@ -2681,10 +2741,71 @@ export function auditMt5HistoryCandidate(
         cleanInst === 'XAUUSD' ||
         cleanInst === 'XAGUSD' ||
         (cleanInst.endsWith('USD') && !['BTCUSD', 'ETHUSD', 'SOLUSD'].includes(cleanInst));
-      const relThreshold = isExactContractSpecInstrument ? 1.65 : 2.5;
-      const minAbsDelta = isExactContractSpecInstrument ? 2.0 : 3.0;
+
+      // Check single-digit OCR swap (1<->7, 3<->8, 5<->6, 0<->8) even on small profits like $2.10 vs $2.70
+      let digitSwapSuggestion: {
+        suggestedNetProfit: number;
+        pairLabel: string;
+        flippedStr: string;
+      } | null = null;
 
       if (
+        isExactContractSpecInstrument &&
+        closestExpectedAbs !== null &&
+        closestSignedExpected !== null &&
+        Math.abs(absReported - closestExpectedAbs) >= 0.35 &&
+        minRelativeError >= 1.18
+      ) {
+        const OCR_CONFUSION_MAP: Record<string, string[]> = {
+          '1': ['7'],
+          '7': ['1'],
+          '3': ['8'],
+          '8': ['3', '0'],
+          '5': ['6'],
+          '6': ['5'],
+          '0': ['8'],
+        };
+        const baseStr = Math.abs(netProfit).toFixed(2);
+        const currentErr = Math.abs(Math.abs(netProfit) - Math.abs(closestSignedExpected));
+        let bestDelta = Infinity;
+        for (let ci = 0; ci < baseStr.length; ci++) {
+          const ch = baseStr[ci];
+          const alts = OCR_CONFUSION_MAP[ch];
+          if (!alts) continue;
+          for (const alt of alts) {
+            const mutatedStr = `${baseStr.slice(0, ci)}${alt}${baseStr.slice(ci + 1)}`;
+            const mutatedVal = Number(mutatedStr);
+            if (!Number.isFinite(mutatedVal) || mutatedVal <= 0) continue;
+            const netExpected = Number((closestSignedExpected - comm + swap).toFixed(2));
+            const signedCand = netProfit < 0 ? -mutatedVal : mutatedVal;
+            const err = Math.abs(signedCand - netExpected);
+            const tolerance = Math.max(0.22, Math.abs(netExpected) * 0.12);
+            if (err <= tolerance && currentErr >= err * 2.5 && err < bestDelta) {
+              bestDelta = err;
+              const sortedPair = [ch, alt].sort().join(' ↔ ');
+              digitSwapSuggestion = {
+                suggestedNetProfit: Number(signedCand.toFixed(2)),
+                pairLabel: sortedPair,
+                flippedStr: `${signedCand >= 0 ? '+' : ''}${signedCand.toFixed(2)}`,
+              };
+            }
+          }
+        }
+      }
+
+      const relThreshold = isExactContractSpecInstrument ? 1.65 : 2.5;
+      const minAbsDelta = isExactContractSpecInstrument ? 1.5 : 3.0;
+
+      if (digitSwapSuggestion) {
+        issues.push({
+          code: 'MAGNITUDE_MISMATCH',
+          severity: 'warning',
+          messageId: `Angka Profit (${netProfit >= 0 ? '+' : ''}${netProfit.toFixed(2)}) berpotensi tertukar digit OCR (${digitSwapSuggestion.pairLabel}): kalkulasi ${lot.toFixed(2)} lot · ${entry}→${exit} mendekati ${digitSwapSuggestion.flippedStr}.`,
+          messageEn: `Profit (${netProfit >= 0 ? '+' : ''}${netProfit.toFixed(2)}) looks like a single-digit OCR swap (${digitSwapSuggestion.pairLabel}): ${lot.toFixed(2)} lot · ${entry}→${exit} points to ${digitSwapSuggestion.flippedStr}.`,
+          suggestedNetProfit: digitSwapSuggestion.suggestedNetProfit,
+        });
+      } else if (
+        Math.abs(reportedGross) >= 1.5 &&
         Number.isFinite(minRelativeError) &&
         closestExpectedAbs !== null &&
         closestSignedExpected !== null &&
@@ -3026,7 +3147,8 @@ async function runMt5HistoryOcrFallback(
     psm: '3' | '6'
   ) => {
     try {
-      const ocr = await runOfflineTesseractOcr(img, { psm });
+      const rawOcr = await runOfflineTesseractOcr(img, { psm });
+      const ocr = await refineMt5OcrNumericWordsFromImage(imageDataUrl, rawOcr, preprocess);
       const parsed = parseMt5HistoryRowsFromOcrText(ocr.fullText, {
         lines: ocr.lines,
         words: ocr.words,
@@ -3037,9 +3159,9 @@ async function runMt5HistoryOcrFallback(
         variantMode,
         psm,
         preprocess,
-        workerInitMs: ocr.telemetry?.workerInitMs ?? 0,
-        workerReused: ocr.telemetry?.workerReused ?? false,
-        recognizeMs: ocr.telemetry?.recognizeMs ?? 0,
+        workerInitMs: rawOcr.telemetry?.workerInitMs ?? 0,
+        workerReused: rawOcr.telemetry?.workerReused ?? false,
+        recognizeMs: rawOcr.telemetry?.recognizeMs ?? 0,
         confidence: Number.isFinite(ocr.confidence) ? Number(ocr.confidence.toFixed(1)) : 0,
         wordBoxCount: ocr.words.length,
         lineCount: ocr.lines.length,
@@ -3726,7 +3848,7 @@ export function parseMt5HistoryRowsFromOcrText(
     '[0-9]{1,3}(?:\\.[0-9]{3})+,[0-9]{1,5}|[0-9]{1,3}(?:[ .][0-9]{3})+[.,][0-9]{1,5}|[0-9]{1,6}[.,][0-9]{1,5}';
 
   const DATETIME_GLOBAL_RE =
-    /\b((?:19|20)\d{2})([.\-\/])(\d{1,2})\2(\d{1,2})\s+(\d{1,2}:\d{2})(?::(\d{2}))?|\b(\d{1,2})([.\-\/])(\d{1,2})\7((?:19|20)\d{2})\s+(\d{1,2}:\d{2})(?::(\d{2}))?/g;
+    /\b((?:19|20)\d{2})([.\-\/])(\d{1,2})\2(\d{1,2})\s+(\d{1,2}:\d{2})(?::(\d{2}))?|\b(\d{1,2})([.\-\/])(\d{1,2})\8((?:19|20)\d{2})\s+(\d{1,2}:\d{2})(?::(\d{2}))?/g;
 
   const stripDatesAndTickets = (txt: string): string =>
     txt
@@ -3743,9 +3865,12 @@ export function parseMt5HistoryRowsFromOcrText(
 
   const sanitizeNumericOcrNoise = (txt: string): string =>
     txt
-      .replace(/(?<=\d)[Oo](?=\d|[.,])|(?<=[.,])[Oo](?=\d)|\b[Oo](?=\.\d)/g, '0')
-      .replace(/(?<=\d)[lI|](?=\d|[.,])|(?<=[.,])[lI|](?=\d)/g, '1')
+      .replace(/(?<=\d)[OoQD](?=\d|[.,])|(?<=[.,])[OoQD](?=\d)|(?:^|(?<=[\s+\-(]))[OoQD](?=[.,]\d)/g, '0')
+      .replace(/(?<=\d)[lI|](?=\d|[.,])|(?<=[.,])[lI|](?=\d)|(?:^|(?<=[\s+\-(]))[lI|](?=[.,]\d|\d+[.,]\d)/g, '1')
       .replace(/(?<=\d)[lI|]\b/g, '1')
+      .replace(/(?<=\d)[Ss](?=\d|[.,])|(?<=[.,])[Ss](?=\d)|(?:^|(?<=[\s+\-(]))[Ss](?=[.,]\d|\d+[.,]\d)/g, '5')
+      .replace(/(?<=\d)[Zz](?=\d|[.,])|(?<=[.,])[Zz](?=\d)|(?:^|(?<=[\s+\-(]))[Zz](?=[.,]\d|\d+[.,]\d)/g, '2')
+      .replace(/(?<=\d)B(?=\d|[.,])|(?<=[.,])B(?=\d)/g, '8')
       .replace(/(\d)[.,]\s+(?=\d{2,5}\b)/g, '$1.')
       .replace(/(\d)\s+[.,](\d{1,5}\b)/g, '$1.$2');
 
@@ -3855,7 +3980,7 @@ export function parseMt5HistoryRowsFromOcrText(
       : 0.01;
     if (!normalizedHeaderLot) {
       const lotLineClean = sanitizeNumericOcrNoise(line.slice((headerMatch.index || 0) + headerMatch[0].length));
-      const lotFallback = lotLineClean.match(/\b(0\.\d{2}|[1-9]\d{0,2}[.,]\d{2})\b/);
+      const lotFallback = lotLineClean.match(/\b(0\.\d{1,3}|[1-9]\d{0,2}[.,]\d{1,3})\b/);
       if (lotFallback) {
         const candLot = parseSignedMt5Number(lotFallback[1], false, 'EURUSD');
         if (candLot !== null && candLot >= 0.01 && candLot <= 100) lotSize = candLot;
@@ -3897,7 +4022,10 @@ export function parseMt5HistoryRowsFromOcrText(
       }
     }
     if (!closeDateTime && allDtList.length > 0) {
-      closeDateTime = allDtList[0];
+      closeDateTime = allDtList[allDtList.length - 1];
+      if (!openDateTime && allDtList.length >= 2) {
+        openDateTime = allDtList[0];
+      }
     }
     if (!closeDateTime) {
       const anyDts = Array.from(windowText.matchAll(DATETIME_GLOBAL_RE))
@@ -4256,12 +4384,18 @@ export function parseMt5HistoryRowsFromOcrText(
             ) {
               continue;
             }
+            let candidateRightText = rb.text;
+            if (Math.abs(rb.y - headerY) <= 12) {
+              const hdrTail = line.slice((headerMatch.index || 0) + headerMatch[0].length).trim();
+              if (!hdrTail) continue;
+              candidateRightText = hdrTail;
+            }
             // Skip timestamp-only bands on the top-right (e.g. "2026.11.03 14:22:10")
-            if (/^(?:19|20)\d{2}[.\-\/]\d{1,2}|\b\d{1,2}:\d{2}/.test(rb.text.trim()) && !/[+-]?\d+[.,]\d{2}$/.test(rb.text.trim())) {
-              const strippedTime = stripDatesAndTickets(rb.text).trim();
+            if (/^(?:19|20)\d{2}[.\-\/]\d{1,2}|\b\d{1,2}:\d{2}/.test(candidateRightText.trim()) && !/[+-]?\d+[.,]\d{2}$/.test(candidateRightText.trim())) {
+              const strippedTime = stripDatesAndTickets(candidateRightText).trim();
               if (!strippedTime) continue;
             }
-            const spatialToks = extractProfitTokensFromLine(rb.text);
+            const spatialToks = extractProfitTokensFromLine(candidateRightText);
             if (spatialToks.length > 0) {
               const parsedPnl = parseSignedMt5Number(
                 spatialToks[spatialToks.length - 1],
@@ -4275,7 +4409,7 @@ export function parseMt5HistoryRowsFromOcrText(
               }
             } else {
               // Recover space-split decimal on right-hand profit column (e.g. "-12 50" -> "-12.50")
-              const cleanSp = sanitizeNumericOcrNoise(stripDatesAndTickets(rb.text)).replace(
+              const cleanSp = sanitizeNumericOcrNoise(stripDatesAndTickets(candidateRightText)).replace(
                 /([+-])\s+(?=\d)/g,
                 '$1'
               );
@@ -4327,12 +4461,15 @@ export function parseMt5HistoryRowsFromOcrText(
       }
     }
 
+    const NON_PROFIT_META_LINE_RE =
+      /^\s*(?:Open|Close|Time|ID|Order|Deal|Magic|Comment)\b\s*[:=#]?/i;
+
     // Check immediate sub-lines (Line 1..2 before any S/L, T/P, Swap, Comm, Open detail rows)
-    // Handles MT5 layouts where P/L sits on the price row or splits to its own band between Line 0 and Line 1
+    // Handles MT5 layouts where P/L sits on the price row or shares a line with Commission/Swap
     if (!foundProfit) {
       for (const idx of subLineIndices) {
         if (idx > 3) break;
-        if (DETAIL_LINE_PREFIX_RE.test(windowLines[idx]) || consumedAsStackedDetailLines.has(idx)) {
+        if (NON_PROFIT_META_LINE_RE.test(windowLines[idx]) || consumedAsStackedDetailLines.has(idx)) {
           continue;
         }
         const subTokens = extractProfitTokensFromLine(windowLines[idx]);
@@ -4351,12 +4488,12 @@ export function parseMt5HistoryRowsFromOcrText(
       }
     }
 
-    // Final non-detail fallback across remaining window lines (skipping all stacked & labeled detail rows)
+    // Final non-detail fallback across remaining window lines (skipping stacked & pure metadata rows)
     if (!foundProfit) {
       const nonDetailJoined = windowLines
         .map((wl, idx) => {
           if (idx === 0) return wl.slice((headerMatch.index || 0) + headerMatch[0].length);
-          if (DETAIL_LINE_PREFIX_RE.test(wl) || consumedAsStackedDetailLines.has(idx)) return '';
+          if (NON_PROFIT_META_LINE_RE.test(wl) || consumedAsStackedDetailLines.has(idx)) return '';
           return wl;
         })
         .filter(Boolean)

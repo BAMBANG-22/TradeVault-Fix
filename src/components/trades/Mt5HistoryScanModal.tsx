@@ -307,7 +307,7 @@ export const Mt5HistoryScanModal: React.FC<Mt5HistoryScanModalProps> = ({
       const prepared = await Promise.all(
         imageFiles.map(async (file, i) => {
           const seqIndex = nextImageSeqRef.current++;
-          const dataUrl = await prepareCrispMt5Screenshot(file, 1280, 3600, 0.9);
+          const dataUrl = await prepareCrispMt5Screenshot(file, 1600, 4800, 0.95);
           return {
             id: `ss_${Date.now()}_${seqIndex}_${i}_${Math.random().toString(36).slice(2, 6)}`,
             sourceImageIndex: seqIndex,
@@ -555,7 +555,10 @@ export const Mt5HistoryScanModal: React.FC<Mt5HistoryScanModalProps> = ({
   };
 
   const applyAuditQuickFix = (cand: Mt5HistoryTradeCandidate, issue: Mt5AuditIssue) => {
-    if (issue.code === 'SIGN_MISMATCH' && issue.suggestedNetProfit !== undefined) {
+    if (
+      (issue.code === 'SIGN_MISMATCH' || issue.code === 'MAGNITUDE_MISMATCH') &&
+      issue.suggestedNetProfit !== undefined
+    ) {
       patchCandidate(cand.tempId, {
         netProfit: issue.suggestedNetProfit,
         ocrSignRecovered: false,
@@ -1642,7 +1645,8 @@ export const Mt5HistoryScanModal: React.FC<Mt5HistoryScanModalProps> = ({
                           </div>
 
                           {(issue.code === 'SIGN_MISMATCH' ||
-                            issue.code === 'CLOSE_TYPE_PROFIT_CONFLICT') && (
+                            issue.code === 'CLOSE_TYPE_PROFIT_CONFLICT' ||
+                            issue.suggestedNetProfit !== undefined) && (
                             <div className="mt-1.5 pl-4 flex flex-wrap items-center gap-1.5">
                               {issue.suggestedNetProfit !== undefined && (
                                 <button

@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.5.1 · #VLO-2612-ALF15 (2026-12-01)
+- Trade News Medium-Impact Movers, Tanya AI Context & OpenRouter Gemma 4: Menambahkan penggerak pasar Medium-Impact (ISM/JOLTS) ke Trade News, isolasi konteks berita vs jurnal di Tanya AI, pemahaman bahasa santai & jawaban jujur tanpa dump data, pesan kegagalan orang pertama, serta update model gratis OpenRouter ke Gemma 4 & auto-router.
+
 ## v1.3.8 · #VLO-2611-JRV11 (2026-11-26)
 - Asisten Pribadi AI ala Jarvis/Alfred, Live XAUUSD & Memori Offline: Menambahkan 4-jalur router cerdas (basa-basi & ganti panggilan nama tanpa bocor data market, penjaga batas ranah, cek harga XAU/USD real-time dari Vela, serta auto-sync latar belakang berita/fundamental/Polymarket), memori jangka panjang offline (maks. 25 catatan + pengelola di menu Tema), serta tombol Akhiri Sesi & Auto-New-Day rollover (sinkron penuh dengan Supabase Edge Function).
 

@@ -1,0 +1,59 @@
+name: Sync from AI Studio
+
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: 'Files to sync (space-separated)'
+        required: true
+        default: 'package.json src/config/appVersion.ts src/utils/agentDeskContext.ts src/server/agentDeskOrchestrator.ts supabase/functions/tradevault-api/index.ts'
+      commit_message:
+        description: 'Commit message'
+        required: true
+        default: 'v1.5.0 (#VLO-2611-ALF14): Alfred/Jarvis AI companion, exact local clock & micro-forensic journal'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout TradeVault main
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.AISTUDIO_SYNC_TOKEN || github.token }}
+
+      - name: Clone TradeVault-Fix and copy changed files
+        env:
+          SYNC_TOKEN: ${{ secrets.AISTUDIO_SYNC_TOKEN }}
+          FILES: ${{ inputs.files }}
+        run: |
+          if [ -n "$SYNC_TOKEN" ]; then
+            git clone --depth 1 "https://x-access-token:${SYNC_TOKEN}@github.com/BAMBANG-22/TradeVault-Fix.git" /tmp/aistudio-src
+          else
+            git clone --depth 1 "https://github.com/BAMBANG-22/TradeVault-Fix.git" /tmp/aistudio-src
+          fi
+          for f in $FILES; do
+            if [ -f "/tmp/aistudio-src/$f" ]; then
+              mkdir -p "$(dirname "$f")"
+              cp "/tmp/aistudio-src/$f" "$f"
+              echo "Copied: $f"
+            else
+              echo "WARNING: File not found in TradeVault-Fix: $f"
+            fi
+          done
+
+      - name: Commit and push to main
+        env:
+          COMMIT_MSG: ${{ inputs.commit_message }}
+        run: |
+          git config user.name "BAMBANG-22"
+          git config user.email "Bambang.andika212@gmail.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes detected. Already up to date!"
+          else
+            git commit -m "$COMMIT_MSG"
+            git push origin HEAD:main
+          fi

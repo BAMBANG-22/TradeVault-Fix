@@ -103,8 +103,8 @@ const sampleIntermarket: {
   assert.ok(
     serverSrc.includes('/api/macro-news/analyze') &&
       serverSrc.includes('GoogleGenAI') &&
-      serverSrc.includes('gemini-2.5-flash'),
-    'server.ts must implement /api/macro-news/analyze using GoogleGenAI SDK'
+      serverSrc.includes('NEWS_MODEL_CASCADE'),
+    'server.ts must implement /api/macro-news/analyze using GoogleGenAI SDK and NEWS_MODEL_CASCADE'
   );
   assert.ok(
     !analyzerSrc.includes('generativelanguage.googleapis.com'),
@@ -115,10 +115,10 @@ const sampleIntermarket: {
     'clientSideMacroAnalyzer.ts must route requests through server-side /api/macro-news/analyze endpoint'
   );
   assert.ok(
-    fetcherSrc.includes('api.allorigins.win') &&
+    fetcherSrc.includes('/api/proxy') &&
       fetcherSrc.includes('https://nfs.faireconomy.media/ff_calendar_thisweek.json') &&
       fetcherSrc.includes('query1.finance.yahoo.com/v8/finance/chart/'),
-    'macroFeedFetcher.ts must wrap ForexFactory & Yahoo Finance with CORS proxy and 8-second timeout fallbacks'
+    'macroFeedFetcher.ts must wrap ForexFactory & Yahoo Finance with /api/proxy and 8-second timeout fallbacks'
   );
   assert.ok(
     viewSrc.includes('executeClientSideMacroAnalysis') &&

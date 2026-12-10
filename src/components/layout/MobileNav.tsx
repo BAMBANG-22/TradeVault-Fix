@@ -24,7 +24,7 @@ import {
   Layers,
   MessageSquareText,
 } from 'lucide-react';
-import { AppSettings } from '../../types/settings';
+import { AppSettings, CapitalTransactionType } from '../../types/settings';
 import { useTheme } from '../../utils/theme';
 import { useLanguage } from '../../utils/language';
 import { getUserAvatarUrl } from '../../utils/supabaseClient';
@@ -32,6 +32,7 @@ import { resolveConfiguredAccounts } from '../../utils/journalExtras';
 import { APP_VERSION } from '../../config/appVersion';
 import { BrandLogo } from './BrandLogo';
 import { PWAInstallButton } from './PWAInstallButton';
+import { MenuCashflowEquityHeader } from './MenuCashflowEquityHeader';
 
 interface MobileNavProps {
   activeTab: string;
@@ -39,7 +40,6 @@ interface MobileNavProps {
   isOpen: boolean;
   onClose: () => void;
   tradesCount: number;
-  currentEquity: number;
   settings: AppSettings;
   onOpenLocalInfo: () => void;
   onOpenBackupModal: () => void;
@@ -48,6 +48,7 @@ interface MobileNavProps {
   onOpenAccount: () => void;
   onAddTrade?: () => void;
   onOpenAccountSwitcher?: () => void;
+  onOpenCashflow?: (mode: CapitalTransactionType) => void;
 }
 
 export const MobileNav: React.FC<MobileNavProps> = ({
@@ -61,6 +62,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
   onOpenAccount,
   onAddTrade,
   onOpenAccountSwitcher,
+  onOpenCashflow,
 }) => {
   const { isDark, toggleTheme } = useTheme();
   const { isEn, tr } = useLanguage();
@@ -334,6 +336,17 @@ export const MobileNav: React.FC<MobileNavProps> = ({
                 </button>
               )}
             </div>
+
+            {/* 2B. Deposit & Withdraw Fluid Selector (di atas Menu Utama) */}
+            {onOpenCashflow && (
+              <MenuCashflowEquityHeader
+                testIdPrefix="mobile-menu"
+                onSelectCashflow={(mode) => {
+                  onClose();
+                  onOpenCashflow(mode);
+                }}
+              />
+            )}
 
             {/* 3. Menu Utama (4 Tampilan Utama) */}
             <div

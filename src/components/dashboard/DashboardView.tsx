@@ -292,17 +292,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     [selectedPeriod]
   );
 
-  // Base settings using pure contributed capital (so deposits/withdrawals are never treated as trading profit)
-  const effectiveCapitalSettings = useMemo(
-    () => ({
+  // Growth % capital denominator uses invested capital (startingBalance + deposits, never minus profit withdrawals)
+  // so withdrawing profits never shrinks the denominator or inflates Growth %.
+  const effectiveCapitalSettings = useMemo(() => {
+    const investedCapital =
+      (settings.startingBalance || 0) + (capitalBreakdown.totalDeposits || 0);
+    return {
       ...settings,
       startingBalance:
-        capitalBreakdown.netContributedCapital > 0
-          ? capitalBreakdown.netContributedCapital
-          : settings.startingBalance,
-    }),
-    [settings, capitalBreakdown.netContributedCapital]
-  );
+        investedCapital > 0 ? Number(investedCapital.toFixed(2)) : settings.startingBalance,
+    };
+  }, [settings, capitalBreakdown.totalDeposits]);
 
   // Period-filtered trades & starting balance using the exact same Analytics engine
   const { filteredTrades: periodTrades, periodStartingBalance } = useMemo(
