@@ -55,6 +55,14 @@ function prefersReducedMotion(): boolean {
   }
 }
 
+function scheduleAnimationFrame(callback: () => void): void {
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(callback);
+  } else {
+    globalThis.setTimeout(callback, 16);
+  }
+}
+
 /**
  * Lightweight GPU-composited veil fallback for browsers without View Transitions API.
  * Uses only opacity + translateZ(0) so zero CPU color interpolation occurs.
@@ -77,8 +85,8 @@ function runFallbackGpuVeil(targetTheme: AppTheme): void {
     ].join(';');
 
     document.body.appendChild(veil);
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
+    scheduleAnimationFrame(() => {
+      scheduleAnimationFrame(() => {
         veil.style.opacity = '0';
       });
     });
@@ -137,8 +145,8 @@ export function setStoredTheme(theme: AppTheme): void {
   commitThemeChange(theme);
   runFallbackGpuVeil(theme);
 
-  window.requestAnimationFrame(() => {
-    window.requestAnimationFrame(() => {
+  scheduleAnimationFrame(() => {
+    scheduleAnimationFrame(() => {
       root.classList.remove(THEME_INSTANT_CLASS);
     });
   });

@@ -23,6 +23,7 @@ import {
   SlidersHorizontal,
   ChevronDown,
   X,
+  AlertTriangle,
 } from 'lucide-react';
 import { setNewsCycleOfflineMode } from '../utils/apiConfig';
 import {
@@ -31,17 +32,32 @@ import {
   loadStoredManualAmdOverride,
   loadStoredTradingConfluenceMode,
   saveStoredTradingConfluenceMode,
+  loadStoredSignalStrategyMode,
+  saveStoredSignalStrategyMode,
+  loadStoredMt5PriceOffset,
+  saveStoredMt5PriceOffset,
+  sanitizeMt5PriceOffset,
   MANUAL_AMD_OVERRIDE_CHANGE_EVENT,
   MANUAL_AMD_OVERRIDE_STORAGE_KEY,
   SESSION_HOURS_WIB_CHANGE_EVENT,
   SESSION_HOURS_WIB_STORAGE_KEY,
   TRADING_CONFLUENCE_MODE_CHANGE_EVENT,
   TRADING_CONFLUENCE_MODE_STORAGE_KEY,
+  SIGNAL_STRATEGY_MODE_CHANGE_EVENT,
+  SIGNAL_STRATEGY_MODE_STORAGE_KEY,
+  MT5_PRICE_OFFSET_CHANGE_EVENT,
+  MT5_PRICE_OFFSET_STORAGE_KEY,
   type TradingConfluenceMode,
   type ManualAmdOverrideMode,
   type SessionHoursWibConfig,
   type SmcLimitOrderSetup,
+  type SignalStrategyMode,
 } from '../utils/confluenceEngine';
+import {
+  loadLocalCachedMacroSnapshotSync,
+  MACRO_LOCAL_SYNC_EVENT,
+  MACRO_SNAPSHOT_LOCAL_STORAGE_KEY,
+} from '../utils/macroNewsEngine';
 import {
   getWibDateKey,
   getSignalHistoryEffectiveDateKey,
@@ -305,6 +321,14 @@ const MemoSignalCard: React.FC<MemoSignalCardProps> = React.memo(
                   {cardDateLabel} · {group.createdTimeWib}
                 </span>
                 <span aria-hidden="true">·</span>
+                <span className="font-semibold text-[#0F172A] dark:text-[#CBD5E1]">
+                  {group.strategyMethod === 'SNR' ? 'SNR' : 'SMC'}
+                  {group.sourceTf ? ` ${group.sourceTf}` : ''}
+                  {group.strategyMethod === 'SNR' && group.touchCount && group.touchCount >= 2
+                    ? ` · ${group.touchCount}x`
+                    : ''}
+                </span>
+                <span aria-hidden="true">·</span>
                 <span className="text-[#0F172A] dark:text-[#CBD5E1] font-medium">
                   {isPreviousBatch ? 'Previous' : 'On Going'}
                 </span>
@@ -342,18 +366,34 @@ const MemoSignalCard: React.FC<MemoSignalCardProps> = React.memo(
 
           {/* High-Clarity Price Matrix: Entry (Focus), SL (Rose Red), TP 1/2/Max (Emerald Green) */}
           <div className="space-y-2 text-xs">
-            <div className="flex items-baseline justify-between gap-2 pb-2 border-b border-[#E4E4E7]/70 dark:border-[#20252D]/80">
-              <div className="flex items-baseline gap-2">
-                <span className="text-[11px] text-[#526071] dark:text-[#929BA9] font-sans font-medium">
-                  Entry Limit
-                </span>
-                <span className="text-[10px] text-[#526071]/80 dark:text-[#929BA9]/80">
-                  Spot {group.spotPriceAtCapture.toFixed(1)}
+            <div className="pb-2 border-b border-[#E4E4E7]/70 dark:border-[#20252D]/80 space-y-0.5">
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline gap-2">
+                  <span className="text-[11px] text-[#526071] dark:text-[#929BA9] font-sans font-medium">
+                    Entry Limit
+                  </span>
+                  <span className="text-[10px] text-[#526071]/80 dark:text-[#929BA9]/80">
+                    Spot {group.spotPriceAtCapture.toFixed(1)}
+                  </span>
+                </div>
+                <span className="text-base sm:text-[17px] font-bold tracking-tight text-[#0F172A] dark:text-[#F2F4F7]">
+                  {group.entryLimit.toFixed(1)}
                 </span>
               </div>
-              <span className="text-base sm:text-[17px] font-bold tracking-tight text-[#0F172A] dark:text-[#F2F4F7]">
-                {group.entryLimit.toFixed(1)}
-              </span>
+              {typeof group.entryZoneLow === 'number' &&
+                typeof group.entryZoneHigh === 'number' &&
+                group.entryZoneHigh > group.entryZoneLow + 0.1 && (
+                  <div className="flex items-center justify-between text-[10px] text-[#526071] dark:text-[#929BA9]">
+                    <span className="font-sans">
+                      {group.strategyMethod === 'SNR'
+                        ? tr('Zona S/R (Proximal)', 'S/R Zone (Proximal)')
+                        : tr('Zona OB+FVG (Proximal)', 'OB+FVG Zone (Proximal)')}
+                    </span>
+                    <span>
+                      {group.entryZoneLow.toFixed(1)} – {group.entryZoneHigh.toFixed(1)}
+                    </span>
+                  </div>
+                )}
             </div>
 
             {/* Stop Loss — Clear & High-Contrast */}
@@ -373,21 +413,25 @@ const MemoSignalCard: React.FC<MemoSignalCardProps> = React.memo(
             <div className="pt-1.5 border-t border-[#E4E4E7]/60 dark:border-[#20252D]/70 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-sans font-medium text-[#526071] dark:text-[#929BA9]">
-                  TP 1
+                  {group.strategyMethod === 'SNR' ? 'TP 1 (Mid)' : 'TP 1'}
                 </span>
                 <span className="text-[13px] font-semibold text-[#059669] dark:text-[#00A878]">
                   {group.tp1.toFixed(1)}{' '}
-                  <span className="text-[10px] font-normal opacity-80">(1:1)</span>
+                  <span className="text-[10px] font-normal opacity-80">
+                    ({group.tp1RrLabel || '1:1'})
+                  </span>
                 </span>
               </div>
 
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-sans font-medium text-[#526071] dark:text-[#929BA9]">
-                  TP 2
+                  {group.strategyMethod === 'SNR' ? 'TP 2 (Range)' : 'TP 2'}
                 </span>
                 <span className="text-[13px] font-semibold text-[#059669] dark:text-[#00A878]">
                   {group.tp2.toFixed(1)}{' '}
-                  <span className="text-[10px] font-normal opacity-80">(1:2)</span>
+                  <span className="text-[10px] font-normal opacity-80">
+                    ({group.tp2RrLabel || '1:2'})
+                  </span>
                 </span>
               </div>
 
@@ -550,6 +594,10 @@ const MemoHistorySignalCard: React.FC<MemoHistorySignalCardProps> = React.memo(
             </div>
 
             <p className="mt-1 text-[11px] text-[#526071] dark:text-[#929BA9] font-sans truncate">
+              <span className="font-semibold text-[#0F172A] dark:text-[#CBD5E1]">
+                {item.strategyMethod === 'SNR' ? 'SNR' : 'SMC'}
+              </span>
+              {' · '}
               {formatDateKeyHuman(item.dateKey, todayDateKey)} {item.createdTimeWib} →{' '}
               {formatDateKeyHuman(effectiveClosedDateKey, todayDateKey)} {item.closedTimeWib || '—'}
             </p>
@@ -580,21 +628,25 @@ const MemoHistorySignalCard: React.FC<MemoHistorySignalCardProps> = React.memo(
             <div className="pt-1.5 border-t border-[#E4E4E7]/60 dark:border-[#20252D]/70 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-[#526071] dark:text-[#929BA9] font-sans">
-                  TP 1
+                  {item.strategyMethod === 'SNR' ? 'TP 1 (Mid)' : 'TP 1'}
                 </span>
                 <span className="text-[13px] font-semibold text-[#059669] dark:text-[#00A878]">
                   {item.tp1.toFixed(1)}{' '}
-                  <span className="text-[10px] opacity-80 font-normal">(1:1)</span>
+                  <span className="text-[10px] opacity-80 font-normal">
+                    ({item.tp1RrLabel || '1:1'})
+                  </span>
                 </span>
               </div>
 
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-[#526071] dark:text-[#929BA9] font-sans">
-                  TP 2
+                  {item.strategyMethod === 'SNR' ? 'TP 2 (Range)' : 'TP 2'}
                 </span>
                 <span className="text-[13px] font-semibold text-[#059669] dark:text-[#00A878]">
                   {item.tp2.toFixed(1)}{' '}
-                  <span className="text-[10px] opacity-80 font-normal">(1:2)</span>
+                  <span className="text-[10px] opacity-80 font-normal">
+                    ({item.tp2RrLabel || '1:2'})
+                  </span>
                 </span>
               </div>
 
@@ -668,6 +720,30 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
     setTradingModeState(mode);
     saveStoredTradingConfluenceMode(mode);
   }, []);
+
+  const pendingStrategyCaptureRef = useRef<boolean>(false);
+  const [strategyMode, setStrategyModeState] = useState<SignalStrategyMode>(() =>
+    loadStoredSignalStrategyMode('AUTO')
+  );
+  const setStrategyMode = useCallback((mode: SignalStrategyMode) => {
+    pendingStrategyCaptureRef.current = true;
+    setStrategyModeState(mode);
+    saveStoredSignalStrategyMode(mode);
+  }, []);
+
+  const [mt5PriceOffsetUsd, setMt5PriceOffsetState] = useState<number>(() =>
+    loadStoredMt5PriceOffset()
+  );
+  const setMt5PriceOffsetUsd = useCallback((offset: number) => {
+    const safe = sanitizeMt5PriceOffset(offset);
+    pendingStrategyCaptureRef.current = true;
+    setMt5PriceOffsetState(safe);
+    saveStoredMt5PriceOffset(safe);
+  }, []);
+  const [mt5SyncInput, setMt5SyncInput] = useState<string>('');
+  const [macroCalendarEvents, setMacroCalendarEvents] = useState(() => {
+    return loadLocalCachedMacroSnapshotSync()?.calendarEvents || [];
+  });
   const [selectedSide, setSelectedSide] = useState<'BUY' | 'SELL'>('BUY');
   const [hasUserToggledSide, setHasUserToggledSide] = useState<boolean>(false);
   const hasUserToggledSideRef = useRef<boolean>(false);
@@ -798,14 +874,23 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
       setManualAmdOverride(loadStoredManualAmdOverride());
       setSessionConfig(loadStoredSessionHoursWib());
       setTradingModeState(loadStoredTradingConfluenceMode('SCALP'));
+      setStrategyModeState(loadStoredSignalStrategyMode('AUTO'));
+      setMt5PriceOffsetState(loadStoredMt5PriceOffset());
+    };
+    const syncMacroEvents = () => {
+      setMacroCalendarEvents(loadLocalCachedMacroSnapshotSync()?.calendarEvents || []);
     };
     const handleStorage = (e: StorageEvent) => {
       if (
         e.key === MANUAL_AMD_OVERRIDE_STORAGE_KEY ||
         e.key === SESSION_HOURS_WIB_STORAGE_KEY ||
-        e.key === TRADING_CONFLUENCE_MODE_STORAGE_KEY
+        e.key === TRADING_CONFLUENCE_MODE_STORAGE_KEY ||
+        e.key === SIGNAL_STRATEGY_MODE_STORAGE_KEY ||
+        e.key === MT5_PRICE_OFFSET_STORAGE_KEY
       ) {
         syncAll();
+      } else if (e.key === MACRO_SNAPSHOT_LOCAL_STORAGE_KEY) {
+        syncMacroEvents();
       } else if (e.key === OFFLINE_SIGNALS_STORAGE_KEY) {
         setStoredSignals(loadStoredOfflineSignals());
       } else if (e.key === DELETED_SIGNALS_STORAGE_KEY) {
@@ -817,11 +902,17 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
     window.addEventListener(MANUAL_AMD_OVERRIDE_CHANGE_EVENT, syncAll);
     window.addEventListener(SESSION_HOURS_WIB_CHANGE_EVENT, syncAll);
     window.addEventListener(TRADING_CONFLUENCE_MODE_CHANGE_EVENT, syncAll);
+    window.addEventListener(SIGNAL_STRATEGY_MODE_CHANGE_EVENT, syncAll);
+    window.addEventListener(MT5_PRICE_OFFSET_CHANGE_EVENT, syncAll);
+    window.addEventListener(MACRO_LOCAL_SYNC_EVENT, syncMacroEvents);
     window.addEventListener('storage', handleStorage);
     return () => {
       window.removeEventListener(MANUAL_AMD_OVERRIDE_CHANGE_EVENT, syncAll);
       window.removeEventListener(SESSION_HOURS_WIB_CHANGE_EVENT, syncAll);
       window.removeEventListener(TRADING_CONFLUENCE_MODE_CHANGE_EVENT, syncAll);
+      window.removeEventListener(SIGNAL_STRATEGY_MODE_CHANGE_EVENT, syncAll);
+      window.removeEventListener(MT5_PRICE_OFFSET_CHANGE_EVENT, syncAll);
+      window.removeEventListener(MACRO_LOCAL_SYNC_EVENT, syncMacroEvents);
       window.removeEventListener('storage', handleStorage);
     };
   }, []);
@@ -852,12 +943,37 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
         candlesByTf,
         sessionConfig,
         manualAmdOverride,
+        strategyMode,
+        mt5PriceOffsetUsd,
+        upcomingMacroEvents: macroCalendarEvents,
       }),
-    [tradingMode, livePrice, macroBias, rawMacroContext, candlesByTf, sessionConfig, manualAmdOverride]
+    [
+      tradingMode,
+      livePrice,
+      macroBias,
+      rawMacroContext,
+      candlesByTf,
+      sessionConfig,
+      manualAmdOverride,
+      strategyMode,
+      mt5PriceOffsetUsd,
+      macroCalendarEvents,
+    ]
   );
 
-  const { cycleCompass, buyLimitGroups, sellLimitGroups, buyOption, sellOption, spotPrice } =
-    signalResult;
+  const {
+    cycleCompass,
+    buyLimitGroups,
+    sellLimitGroups,
+    buyOption,
+    sellOption,
+    spotPrice,
+    rawFeedSpotPrice,
+    activeMethod,
+    marketRegime,
+    snrRangeMap,
+    newsBreakoutGuard,
+  } = signalResult;
   const twoStage = cycleCompass.twoStageValidation;
   const activeSidePlan = selectedSide === 'BUY' ? buyOption : sellOption;
 
@@ -1104,6 +1220,41 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
       feedbackTimerRef.current = null;
     }, durationMs);
   }, []);
+
+  // Immediately pull calibrated / switched strategy setups into On Going when user toggles AUTO/SMC/SNR or MT5 offset
+  useEffect(() => {
+    if (!pendingStrategyCaptureRef.current || !spotPrice || spotPrice <= 0) return;
+    pendingStrategyCaptureRef.current = false;
+    const stats = captureSignalsToOfflineVault(true);
+    setViewSection('ACTIVE');
+    const offsetTag =
+      mt5PriceOffsetUsd !== 0
+        ? ` · MT5 ${mt5PriceOffsetUsd > 0 ? '+' : ''}${mt5PriceOffsetUsd.toFixed(1)}`
+        : '';
+    showTimedFeedback(
+      tr(
+        `Mesin aktif: ${activeMethod} (${strategyMode})${offsetTag} · ${
+          stats.added > 0
+            ? `${stats.added} sinyal baru masuk On Going.`
+            : `${stats.promoted} sinyal aktif tersinkron.`
+        }`,
+        `Active engine: ${activeMethod} (${strategyMode})${offsetTag} · ${
+          stats.added > 0
+            ? `${stats.added} new signals added to On Going.`
+            : `${stats.promoted} active signals synced.`
+        }`
+      ),
+      4000
+    );
+  }, [
+    strategyMode,
+    activeMethod,
+    mt5PriceOffsetUsd,
+    spotPrice,
+    captureSignalsToOfflineVault,
+    showTimedFeedback,
+    tr,
+  ]);
 
   useEffect(() => {
     if (pendingManualCaptureRef.current && !isRefreshing && !isLoading && spotPrice > 0) {
@@ -1473,12 +1624,13 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
         return record.tp1Pips || Math.round(Math.abs(record.tp1 - record.entryLimit) * 10);
       }
       if (outcome === 'HIT_TP2') {
-        return 100; // 1:2 = 100 pips
+        const dynamicTp2Pips = Math.round(Math.abs(record.tp2 - record.entryLimit) * 10);
+        return dynamicTp2Pips > 0 ? dynamicTp2Pips : 100;
       }
       if (outcome === 'HIT_TP_MAX') {
         return Math.round(Math.abs(record.tpMax - record.entryLimit) * 10);
       }
-      // HIT_SL: 50 pips + 20 point = 52 pips risk
+      // HIT_SL: slPips + slPoints (e.g. 50 pips + 20 point = 52 pips)
       return -(record.slPips + Math.round(record.slPoints / 10));
     },
     []
@@ -1489,8 +1641,8 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
       record: SmcStoredSignalRecord,
       outcome: Exclude<SmcSignalOutcomeStatus, 'ACTIVE'>
     ): string => {
-      if (outcome === 'HIT_TP1') return 'HIT TP 1 (1:1)';
-      if (outcome === 'HIT_TP2') return 'HIT TP 2 (1:2)';
+      if (outcome === 'HIT_TP1') return `HIT TP 1 (${record.tp1RrLabel || '1:1'})`;
+      if (outcome === 'HIT_TP2') return `HIT TP 2 (${record.tp2RrLabel || '1:2'})`;
       if (outcome === 'HIT_TP_MAX') return `HIT TP MAX (${record.tpMaxRrLabel})`;
       return 'HIT SL';
     },
@@ -1847,10 +1999,13 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
         <div className="relative flex flex-wrap items-center justify-between gap-2.5">
           <div className="min-w-0">
             <h1 className="text-xs font-bold uppercase tracking-[0.14em] text-[#0F172A] dark:text-[#F2F4F7] truncate">
-              SMC Signal · XAU/USD
+              {activeMethod === 'SNR' ? 'SMC / SNR Signal · XAU/USD' : 'SMC Signal · XAU/USD'}
             </h1>
             <p className="text-[11px] text-[#526071] dark:text-[#929BA9] font-mono-numbers tabular-nums mt-0.5 truncate">
               {spotPrice > 0 ? `$${spotPrice.toFixed(1)}` : tr('Memuat...', 'Loading...')}
+              {mt5PriceOffsetUsd !== 0
+                ? ` (MT5 ${mt5PriceOffsetUsd > 0 ? '+' : ''}${mt5PriceOffsetUsd.toFixed(1)})`
+                : ''}
               {` · ${isOfflineMode ? tr('Offline', 'Offline') : tr('Sync Lokal', 'Local Sync')} · ${formattedUpdatedTime}`}
             </p>
           </div>
@@ -1899,9 +2054,9 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
                 aria-expanded={isOptionsMenuOpen}
                 aria-haspopup="menu"
                 onClick={() => setIsOptionsMenuOpen((prev) => !prev)}
-                title={tr('Pengaturan Sinyal', 'Signal Options')}
+                title={tr('Pengaturan Sinyal & Kalibrasi MT5', 'Signal Options & MT5 Calibration')}
                 className={`relative h-8 w-8 inline-flex items-center justify-center rounded-full border transition-colors duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35 ${
-                  isOptionsMenuOpen
+                  isOptionsMenuOpen || mt5PriceOffsetUsd !== 0
                     ? 'bg-[#0F172A] text-white border-[#0F172A] dark:bg-white dark:text-[#050607] dark:border-white'
                     : 'bg-white dark:bg-[#101318] border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
                 }`}
@@ -1913,7 +2068,7 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
                 <div
                   role="menu"
                   style={{ contain: 'layout style' }}
-                  className="absolute right-0 top-full mt-2 w-72 sm:w-80 max-w-[calc(100vw-2rem)] rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_12px_32px_-8px_rgba(15,23,42,0.16)] dark:shadow-[0_16px_36px_-8px_rgba(0,0,0,0.75)] p-3.5 space-y-3 z-40 animate-in fade-in slide-in-from-top-1 duration-150"
+                  className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_12px_32px_-8px_rgba(15,23,42,0.16)] dark:shadow-[0_16px_36px_-8px_rgba(0,0,0,0.75)] p-3.5 space-y-3 z-40 animate-in fade-in slide-in-from-top-1 duration-150"
                 >
                   <div className="flex items-center justify-between border-b border-[#E4E4E7] dark:border-[#20252D] pb-2">
                     <span className="text-[11px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9]">
@@ -1923,6 +2078,83 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
                       <span className="text-[11px] font-mono-numbers text-[#526071] dark:text-[#929BA9]">
                         {deletedForModeCount} {tr('arsip', 'archived')}
                       </span>
+                    )}
+                  </div>
+
+                  {/* MT5 Broker Price Offset Calibration */}
+                  <div
+                    data-testid="smc-mt5-offset-panel"
+                    className="p-3 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {tr('Kalibrasi Harga MT5', 'MT5 Price Calibration')}
+                      </span>
+                      <span className="text-[11px] font-mono-numbers font-bold text-[#0F172A] dark:text-[#F2F4F7]">
+                        {mt5PriceOffsetUsd > 0 ? `+${mt5PriceOffsetUsd.toFixed(1)}` : mt5PriceOffsetUsd.toFixed(1)} USD
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                      {tr(
+                        'Samakan harga Feed app dengan broker MT5 Anda agar Entry, SL, dan TP tidak meleset.',
+                        'Align app feed price with your MT5 broker quote so Entry, SL, and TP match your chart.'
+                      )}
+                    </p>
+
+                    <div className="grid grid-cols-6 gap-1 font-mono-numbers">
+                      {[-1.0, -0.5, -0.1, 0.1, 0.5, 1.0].map((delta) => (
+                        <button
+                          key={delta}
+                          type="button"
+                          onClick={() => setMt5PriceOffsetUsd(mt5PriceOffsetUsd + delta)}
+                          className="h-7 rounded-md border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-[10px] font-semibold text-[#0F172A] dark:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#1E2430] cursor-pointer"
+                        >
+                          {delta > 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)}
+                        </button>
+                      ))}
+                    </div>
+
+                    {rawFeedSpotPrice > 0 && (
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <input
+                          type="number"
+                          step="0.1"
+                          inputMode="decimal"
+                          data-testid="smc-mt5-sync-input"
+                          value={mt5SyncInput}
+                          onChange={(e) => setMt5SyncInput(e.target.value)}
+                          placeholder={`${tr('Harga MT5 skrg', 'MT5 spot')} (${spotPrice.toFixed(1)})`}
+                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-white dark:bg-[#101318] text-xs font-mono-numbers text-[#0F172A] dark:text-[#F2F4F7] focus:outline-none focus:border-[#0F172A] dark:focus:border-white"
+                        />
+                        <button
+                          type="button"
+                          data-testid="smc-mt5-sync-apply"
+                          onClick={() => {
+                            const val = parseFloat(mt5SyncInput);
+                            if (Number.isFinite(val) && val > 100) {
+                              setMt5PriceOffsetUsd(val - rawFeedSpotPrice);
+                              setMt5SyncInput('');
+                            }
+                          }}
+                          className="h-8 px-2.5 rounded-lg bg-[#0F172A] dark:bg-white text-white dark:text-[#050607] text-[11px] font-semibold shrink-0 cursor-pointer hover:opacity-90"
+                        >
+                          {tr('Sync', 'Sync')}
+                        </button>
+                        {mt5PriceOffsetUsd !== 0 && (
+                          <button
+                            type="button"
+                            data-testid="smc-mt5-offset-reset"
+                            onClick={() => {
+                              setMt5PriceOffsetUsd(0);
+                              setMt5SyncInput('');
+                            }}
+                            className="h-8 px-2 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-white shrink-0 cursor-pointer"
+                          >
+                            0
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -2200,7 +2432,85 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
           </div>
         </div>
 
-        {/* Row 2: VALIDASI CHoCH — Full-Width Uncut Status + Tap-to-Expand Complete Explanation */}
+        {/* Row 2: MARKET REGIME & METODE (AUTO / SMC / SNR) */}
+        <div
+          data-testid="smc-market-regime-strip"
+          className="px-3.5 py-2.5 sm:px-4 sm:py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
+              <span className="font-sans font-medium uppercase tracking-[0.08em]">
+                {tr('Kondisi Market', 'Market Regime')} · {marketRegime.timeframeLabel}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>ADX {marketRegime.adx14.toFixed(0)}</span>
+              <span aria-hidden="true">·</span>
+              <span>ER {(marketRegime.efficiencyRatio * 100).toFixed(0)}%</span>
+            </div>
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span
+                className={`text-xs font-bold uppercase tracking-[0.04em] ${
+                  marketRegime.regime === 'RANGING'
+                    ? 'text-[#D97706] dark:text-[#F59E0B]'
+                    : marketRegime.regime === 'TRENDING'
+                    ? 'text-[#059669] dark:text-[#00A878]'
+                    : 'text-[#0F172A] dark:text-[#F2F4F7]'
+                }`}
+              >
+                {marketRegime.regime === 'RANGING'
+                  ? tr('Sideways / Ranging', 'Sideways / Ranging')
+                  : marketRegime.regime === 'TRENDING'
+                  ? tr('Trending', 'Trending')
+                  : tr('Transisi', 'Transition')}
+              </span>
+              <span className="text-[11px] font-mono-numbers text-[#526071] dark:text-[#929BA9]">
+                → {tr('Mesin Aktif:', 'Active Engine:')}{' '}
+                <strong className="text-[#0F172A] dark:text-[#F2F4F7]">{activeMethod}</strong>
+                {activeMethod === 'SNR' && snrRangeMap.majorSupport && snrRangeMap.majorResistance
+                  ? ` · Sup $${snrRangeMap.majorSupport.proximalEdge.toFixed(1)} (${snrRangeMap.majorSupport.touchCount}x) · Res $${snrRangeMap.majorResistance.proximalEdge.toFixed(1)} (${snrRangeMap.majorResistance.touchCount}x)`
+                  : ''}
+              </span>
+            </div>
+          </div>
+
+          <div
+            role="group"
+            aria-label={tr('Metode Sinyal', 'Signal Strategy')}
+            className="inline-grid grid-cols-3 p-0.5 rounded-full bg-[#FAFAFA] dark:bg-[#161A22] border border-[#E4E4E7] dark:border-[#20252D] shrink-0 self-start sm:self-center"
+          >
+            {(['AUTO', 'SMC', 'SNR'] as const).map((m) => {
+              const isSelected = strategyMode === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  data-testid={`smc-strategy-mode-${m.toLowerCase()}`}
+                  onClick={() => setStrategyMode(m)}
+                  className={`h-7 px-2.5 rounded-full text-[11px] font-semibold transition-colors duration-150 whitespace-nowrap cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#0F172A] text-white dark:bg-white dark:text-[#050607]'
+                      : 'text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7]'
+                  }`}
+                >
+                  {m === 'AUTO' ? 'Auto' : m}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Optional High-Impact News Breakout Guard Banner */}
+        {newsBreakoutGuard.isBreakoutRisk && (
+          <div
+            data-testid="smc-news-breakout-guard"
+            className="px-3.5 py-2.5 sm:px-4 bg-[#FFFBEB] dark:bg-[#231B0E] text-[#92400E] dark:text-[#FCD34D] flex items-start gap-2 text-[11px] leading-relaxed"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>{tr(newsBreakoutGuard.warningId || '', newsBreakoutGuard.warningEn || '')}</span>
+          </div>
+        )}
+
+        {/* Row 3: VALIDASI CHoCH — Full-Width Uncut Status + Tap-to-Expand Complete Explanation */}
         <div data-testid="smc-choch-indication-card" className="min-w-0">
           <button
             type="button"
@@ -2212,11 +2522,19 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">
                 <span className="font-sans font-medium uppercase tracking-[0.08em]">
-                  {tradingMode === 'SCALP' ? 'CHoCH · M5/M15' : 'CHoCH · 1H'}
+                  {activeMethod === 'SNR'
+                    ? `SNR · ${tradingMode === 'SCALP' ? 'M15/1H' : '4H/D1'}`
+                    : tradingMode === 'SCALP'
+                    ? 'CHoCH · M5/M15'
+                    : 'CHoCH · 1H'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {activeSidePlan.healthyObAudit.isHealthySmcOb ? 'OB+FVG ✓' : 'Cek OB+FVG'}
+                  {activeMethod === 'SNR'
+                    ? `Mid $${snrRangeMap.midRange.toFixed(1)}`
+                    : activeSidePlan.healthyObAudit.isHealthySmcOb
+                    ? 'OB+FVG ✓'
+                    : 'Cek OB+FVG'}
                 </span>
                 {selectedSide === 'BUY' && twoStage.narrowPullbackHighToBreak > 0 && (
                   <>
@@ -2247,7 +2565,9 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
             </div>
 
             <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] font-mono-numbers leading-snug break-words">
-              {tr(twoStage.statusBadgeId, twoStage.statusBadgeEn)}
+              {activeMethod === 'SNR'
+                ? tr(marketRegime.badgeId, marketRegime.badgeEn)
+                : tr(twoStage.statusBadgeId, twoStage.statusBadgeEn)}
             </p>
           </button>
 
@@ -2257,6 +2577,9 @@ export const SmcSignalPage: React.FC<SmcSignalPageProps> = ({
               className="px-3.5 pb-3 pt-2.5 sm:px-4 sm:pb-3.5 border-t border-dashed border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA]/70 dark:bg-[#161A22]/50 space-y-2 animate-in fade-in slide-in-from-top-1 duration-150"
             >
               <p className="text-xs text-[#334155] dark:text-[#CBD5E1] leading-relaxed text-editorial-justify">
+                {tr(marketRegime.summaryId, marketRegime.summaryEn)}
+              </p>
+              <p className="text-xs text-[#526071] dark:text-[#929BA9] leading-relaxed text-editorial-justify">
                 {tr(twoStage.summaryId, twoStage.summaryEn)}
               </p>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9]">

@@ -199,7 +199,7 @@ const sampleIntermarket: {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Verify Breaking News Keyword Filter, Dual-Channel Oil, & Dynamic Pivot ("Pindah Haluan")
+// 4. Verify Breaking News Keyword Filter, Dual-Channel Oil, & Dynamic Pivot ("Perubahan Arah")
 // ---------------------------------------------------------------------------
 {
   const rawFeed = [
@@ -233,7 +233,7 @@ const sampleIntermarket: {
     'BREAKING_NEWS_KEYWORDS must include Fed, Warsh, Waller, Powell, Trump, Tariff, Hormuz, Iran, Oil, Inflation, CPI, NFP, Rate'
   );
 
-  // Test Dynamic Pivot ("Pindah Haluan"):
+  // Test Dynamic Pivot ("Perubahan Arah"):
   // CPI forecast cools (0.2% vs 0.4% prev -> initial BUY), but NFP is strong (260K vs 185K) AND Waller backs rate hike -> Flips to SELL 1 Arah!
   const cpiEval = evaluateSingleEventForGold('Core CPI m/m', null, 0.2, 0.4);
   const nfpEval = evaluateSingleEventForGold('Non-Farm Employment Change (NFP)', 260, 190, 185);
@@ -288,7 +288,7 @@ const sampleIntermarket: {
   assert.strictEqual(
     pivotSnapshot.scenarioMatrix.dynamicPivotTriggered,
     true,
-    'Dynamic Pivot ("Pindah Haluan") must trigger when CPI cools but Fed official backs rate hike + strong NFP'
+    'Dynamic Pivot ("Perubahan Arah") must trigger when CPI cools but Fed official backs rate hike + strong NFP'
   );
   assert.strictEqual(
     pivotSnapshot.scenarioMatrix.dominantBias,
@@ -296,7 +296,7 @@ const sampleIntermarket: {
     'Dynamic Pivot must flip dominant XAU/USD bias to 1-Way SELL'
   );
 
-  console.log('✓ PASS [4]: Breaking News Keyword Filter, Dual-Channel Oil, & Dynamic Pivot ("Pindah Haluan" -> 1-Way SELL) verified');
+  console.log('✓ PASS [4]: Breaking News Keyword Filter, Dual-Channel Oil, & Dynamic Pivot ("Perubahan Arah" -> 1-Way SELL) verified');
 }
 
 // ---------------------------------------------------------------------------
@@ -379,7 +379,7 @@ const sampleIntermarket: {
   assert.ok(
     XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION.includes('3 FOMC PILLARS') &&
       XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION.includes('DUAL-CHANNEL GEOPOLITICS & US OIL') &&
-      XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION.includes('PINDAH HALUAN'),
+      XAUUSD_MACRO_MASTER_PLAYBOOK_SYSTEM_INSTRUCTION.includes('PERUBAHAN ARAH'),
     'System instruction for Gemini must embed all Master Playbook rules'
   );
 

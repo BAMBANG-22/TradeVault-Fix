@@ -1,4 +1,8 @@
-import type { TradingConfluenceMode, SmcLimitOrderSetup } from './confluenceEngine';
+import type {
+  TradingConfluenceMode,
+  SmcLimitOrderSetup,
+  ActiveSignalMethod,
+} from './confluenceEngine';
 
 export type SmcSignalOutcomeStatus =
   | 'ACTIVE'
@@ -26,13 +30,20 @@ export interface SmcStoredSignalRecord {
   direction: 'BUY' | 'SELL';
   tier: SmcLimitOrderSetup['tier'];
   headerTitle: string;
+  strategyMethod?: ActiveSignalMethod;
+  sourceTf?: string;
+  touchCount?: number;
   entryLimit: number;
+  entryZoneLow?: number;
+  entryZoneHigh?: number;
   stopLoss: number;
   slPips: number;
   slPoints: number;
   tp1: number;
   tp1Pips: number;
+  tp1RrLabel?: string;
   tp2: number;
+  tp2RrLabel?: string;
   tpMax: number;
   tpMaxRrLabel: string;
   isTaken: boolean;
@@ -52,6 +63,7 @@ export interface SmcDeletedSignalRecord {
   tradingMode: TradingConfluenceMode;
   direction: 'BUY' | 'SELL';
   tier: SmcLimitOrderSetup['tier'];
+  strategyMethod?: ActiveSignalMethod;
   headerTitle: string;
   entryLimit: number;
   originalBatchStatus: SmcSignalBatchStatus;
@@ -209,17 +221,22 @@ export function isMatchingSignalSetup(
     direction: 'BUY' | 'SELL';
     tier: SmcLimitOrderSetup['tier'];
     entryLimit: number;
+    strategyMethod?: ActiveSignalMethod;
   },
   b: {
     tradingMode: TradingConfluenceMode;
     direction: 'BUY' | 'SELL';
     tier: SmcLimitOrderSetup['tier'];
     entryLimit: number;
+    strategyMethod?: ActiveSignalMethod;
   },
   toleranceUsd: number = SIGNAL_SETUP_MATCH_TOLERANCE_USD,
   crossTierToleranceUsd: number = SIGNAL_CROSS_TIER_MATCH_TOLERANCE_USD
 ): boolean {
   if (a.tradingMode !== b.tradingMode || a.direction !== b.direction) {
+    return false;
+  }
+  if ((a.strategyMethod || 'SMC') !== (b.strategyMethod || 'SMC')) {
     return false;
   }
   const diff = Math.abs(a.entryLimit - b.entryLimit);
@@ -255,6 +272,7 @@ export function recordDeletedActiveSignal(
     tradingMode: record.tradingMode,
     direction: record.direction,
     tier: record.tier,
+    strategyMethod: record.strategyMethod || 'SMC',
     headerTitle: record.headerTitle,
     entryLimit: record.entryLimit,
     originalBatchStatus,
@@ -269,6 +287,7 @@ export function recordDeletedActiveSignal(
         direction: record.direction,
         tier: record.tier,
         entryLimit: record.entryLimit,
+        strategyMethod: record.strategyMethod,
       })
   );
 
@@ -412,6 +431,7 @@ export function reconcileIncomingSignalsWithDeleted(params: {
       direction: group.direction,
       tier: group.tier,
       entryLimit: group.entryLimit,
+      strategyMethod: group.strategyMethod,
     };
     for (const existing of existingActiveForMode) {
       if (isMatchingSignalSetup(existing, incomingCandidate)) {
@@ -489,6 +509,7 @@ export function reconcileIncomingSignalsWithDeleted(params: {
       direction: group.direction,
       tier: group.tier,
       entryLimit: group.entryLimit,
+      strategyMethod: group.strategyMethod,
     };
     for (const del of deletedForMode) {
       if (isMatchingSignalSetup(del, incomingCandidate)) {
@@ -560,7 +581,7 @@ export function reconcileIncomingSignalsWithDeleted(params: {
 
     const uidBase = Number.isFinite(nowMs) ? nowMs : Date.now();
     newRecords.push({
-      uid: `${currentDayKey}-${tradingMode}-${group.direction}-${group.tier}-${uidBase}-${idx}-${Math.random()
+      uid: `${currentDayKey}-${tradingMode}-${group.strategyMethod || 'SMC'}-${group.direction}-${group.tier}-${uidBase}-${idx}-${Math.random()
         .toString(36)
         .slice(2, 6)}`,
       dateKey: currentDayKey,
@@ -575,13 +596,20 @@ export function reconcileIncomingSignalsWithDeleted(params: {
       direction: group.direction,
       tier: group.tier,
       headerTitle: group.headerTitle,
+      strategyMethod: group.strategyMethod || 'SMC',
+      sourceTf: group.sourceTf,
+      touchCount: group.touchCount,
       entryLimit: group.entryLimit,
+      entryZoneLow: group.entryZoneLow,
+      entryZoneHigh: group.entryZoneHigh,
       stopLoss: group.stopLoss,
       slPips: group.slPips,
       slPoints: group.slPoints,
       tp1: group.tp1,
       tp1Pips: group.tp1Pips,
+      tp1RrLabel: group.tp1RrLabel,
       tp2: group.tp2,
+      tp2RrLabel: group.tp2RrLabel,
       tpMax: group.tpMax,
       tpMaxRrLabel: group.tpMaxRrLabel,
       isTaken: false,

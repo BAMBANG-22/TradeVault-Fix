@@ -1577,6 +1577,36 @@ export function computeDrawdownCurveSeries(
 }
 
 /**
+ * Computes current drawdown strictly from the pure trading equity curve
+ * (isolated from external deposits and withdrawals) so cash withdrawals are
+ * never miscounted as trading losses and deposits never mask active drawdown.
+ */
+export function computeCurrentTradingDrawdown(
+  equityCurve: ReadonlyArray<EquityPoint>
+): {
+  currentDrawdownAmount: number;
+  currentDrawdownPercent: number;
+} {
+  if (!equityCurve || equityCurve.length <= 1) {
+    return {
+      currentDrawdownAmount: 0,
+      currentDrawdownPercent: 0,
+    };
+  }
+  const lastPoint = equityCurve[equityCurve.length - 1];
+  const rawAmt = Number(lastPoint?.drawdownAmount);
+  const rawPct = Number(lastPoint?.drawdownPercent);
+  const currentDrawdownAmount =
+    Number.isFinite(rawAmt) && rawAmt > 0 ? Number(rawAmt.toFixed(2)) : 0;
+  const currentDrawdownPercent =
+    Number.isFinite(rawPct) && rawPct > 0 ? Number(rawPct.toFixed(2)) : 0;
+  return {
+    currentDrawdownAmount,
+    currentDrawdownPercent,
+  };
+}
+
+/**
  * Adaptive currency formatter for Performance Calendar date cells.
  * Guarantees single-line output, strict sign retention (+ / -), no ellipses,
  * tabular alignment, and consistent abbreviation (K for thousands, M for millions)

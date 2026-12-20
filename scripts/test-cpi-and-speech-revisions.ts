@@ -505,7 +505,7 @@ const mockPulse: {
     `Implied ZQ=F tightening spread must produce hikeProbability >= 80%, got ${impliedBackup.hikeProbability}%`
   );
 
-  // 5D. Hawkish Shift -> Pindah Haluan
+  // 5D. Hawkish Shift -> Perubahan Arah
   const hawkishShiftFw = evaluateCmeFedWatchScoring({
     fomcMeetingDate: 'FOMC Desember 2026',
     cutProbability: 15,
@@ -522,7 +522,7 @@ const mockPulse: {
   assert.strictEqual(
     pivotSnap.scenarioMatrix.dynamicPivotTriggered,
     true,
-    'Hawkish shift in CME FedWatch must trigger Dynamic Pivot (Pindah Haluan)'
+    'Hawkish shift in CME FedWatch must trigger Dynamic Pivot (Perubahan Arah)'
   );
 
   // Precision Timestamp Format: "Update Live: HH:mm:ss WIB"

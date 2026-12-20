@@ -153,6 +153,12 @@ jobs:
       - name: Install dependencies (Bun frozen lockfile)
         run: bun install --frozen-lockfile
 
+      - name: Run TypeScript typecheck & macro regression tests
+        run: |
+          bun run lint
+          npx tsx scripts/test-wave1-macro-upgrade.ts
+          npx tsx scripts/test-wave2-macro-upgrade.ts
+
       - name: Build web application
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || '' }}
@@ -164,6 +170,7 @@ jobs:
           export VITE_BUILD_TIMESTAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           echo "Building APK web bundle: commit=${VITE_BUILD_GIT_SHA:0:7}, run=#${VITE_BUILD_RUN_NUMBER}, time=${VITE_BUILD_TIMESTAMP}"
           bun run build
+          rm -rf dist/assets/aistudio
 
       - name: Sync Capacitor Android
         run: npx cap sync android

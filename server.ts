@@ -28,8 +28,13 @@ import {
   evaluateCmeFedWatchScoring,
   computeImpliedFedWatchFromMarketQuotes,
   getUpcomingFomcMeetingInfo,
+  getUsEasternTimezoneInfo,
+  usEasternWallTimeToUtcIso,
+  normalizeUsCalendarTimestampToUtcIso,
+  isFedWatchMeetingStale,
   computeDeterministicMacroSnapshot,
   computeDualHorizonAnalysis,
+  buildSynchronizedExecutionTactic,
   isSnapshotFresh,
   mapRawTradingViewEventsToCalendarEvents,
   ExtendedMarketAssetPulse,
@@ -83,6 +88,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
 
 // Middleware for parsing large JSON / base64 payloads & CORS for standalone mobile APK
@@ -94,6 +100,83 @@ app.use('/api', (req, res, next) => {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Cache-Control, Pragma');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
+    return;
+  }
+  next();
+});
+
+// Lightweight memory-bounded sliding-window rate limiter to protect AI & proxy quotas
+const API_RATE_LIMIT_WINDOW_MS = 60_000;
+const API_RATE_LIMIT_MAX_BUCKETS = 2000;
+const apiRateLimitBuckets = new Map<string, number[]>();
+
+const AI_RATE_LIMITED_PATHS = new Set([
+  '/agent-desk/chat',
+  '/agent-desk/end-session',
+  '/agent-desk/qa-diagnose',
+  '/macro-news/analyze',
+  '/macro-news/fundamental',
+  '/macro-news/fundamental-btc',
+  '/extract-trade-screenshot',
+  '/extract-mt5-history',
+]);
+
+function getClientRateLimitIp(req: express.Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim().slice(0, 64);
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim().slice(0, 64);
+  }
+  return (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function evaluateApiRateLimit(
+  bucketKey: string,
+  maxRequests: number,
+  windowMs = API_RATE_LIMIT_WINDOW_MS
+): { allowed: boolean; retryAfterSec: number; remaining: number } {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  if (apiRateLimitBuckets.size >= API_RATE_LIMIT_MAX_BUCKETS) {
+    for (const [k, stamps] of apiRateLimitBuckets.entries()) {
+      const fresh = stamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) apiRateLimitBuckets.delete(k);
+      else apiRateLimitBuckets.set(k, fresh);
+    }
+  }
+  const existing = (apiRateLimitBuckets.get(bucketKey) || []).filter((t) => t > cutoff);
+  if (existing.length >= maxRequests) {
+    const oldest = existing[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    apiRateLimitBuckets.set(bucketKey, existing);
+    return { allowed: false, retryAfterSec, remaining: 0 };
+  }
+  existing.push(now);
+  apiRateLimitBuckets.set(bucketKey, existing);
+  return { allowed: true, retryAfterSec: 0, remaining: Math.max(0, maxRequests - existing.length) };
+}
+
+app.use('/api', (req, res, next) => {
+  if (req.method === 'OPTIONS' || req.path === '/health') {
+    next();
+    return;
+  }
+  const clientIp = getClientRateLimitIp(req);
+  const isAiPath = AI_RATE_LIMITED_PATHS.has(req.path);
+  const tier = isAiPath ? 'ai' : 'feeds';
+  const maxReqs = isAiPath ? 30 : 120;
+  const verdict = evaluateApiRateLimit(`${tier}:${clientIp}`, maxReqs, API_RATE_LIMIT_WINDOW_MS);
+  res.setHeader('X-RateLimit-Limit', String(maxReqs));
+  res.setHeader('X-RateLimit-Remaining', String(verdict.remaining));
+  if (!verdict.allowed) {
+    res.setHeader('Retry-After', String(verdict.retryAfterSec));
+    res.status(429).json({
+      success: false,
+      error: `Terlalu banyak permintaan dalam 1 menit. Coba lagi dalam ${verdict.retryAfterSec} detik.`,
+    });
     return;
   }
   next();
@@ -420,37 +503,69 @@ app.get('/api/proxy', async (req, res) => {
     return res.status(403).json({ error: 'Target domain is not in the allowed financial feeds list' });
   }
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
-    const isTradingViewTarget = /tradingview\.com/i.test(targetUrl);
-    const isOfficialGovTarget = /(?:^|\.|\/)(?:bls\.gov|federalreserve\.gov)/i.test(targetUrl);
-    const upstreamRes = await fetch(targetUrl, {
-      cache: 'no-store',
-      headers: {
-        'User-Agent': isOfficialGovTarget
-          ? 'TradeVault-Research/1.0 (macro@tradevault.app)'
-          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        Accept: 'application/json, text/plain, text/xml, application/rss+xml, application/atom+xml, text/html, image/*, */*',
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        Pragma: 'no-cache',
-        ...(isTradingViewTarget
-          ? {
-              Origin: 'https://www.tradingview.com',
-              Referer: 'https://www.tradingview.com/',
-            }
-          : {}),
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
+    const MAX_PROXY_BYTES = 8 * 1024 * 1024;
+    let currentUrl = targetUrl;
+    let upstreamRes: globalThis.Response | null = null;
+    for (let hop = 0; hop < 3; hop++) {
+      if (!isAllowedProxyTargetUrl(currentUrl)) {
+        return res.status(403).json({ error: 'Redirect target domain is not allowed' });
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 9000);
+      const isTradingViewTarget = /tradingview\.com/i.test(currentUrl);
+      const isOfficialGovTarget = /(?:^|\.|\/)(?:bls\.gov|federalreserve\.gov)/i.test(currentUrl);
+      try {
+        upstreamRes = await fetch(currentUrl, {
+          cache: 'no-store',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': isOfficialGovTarget
+              ? 'TradeVault-Research/1.0 (macro@tradevault.app)'
+              : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            Accept: 'application/json, text/plain, text/xml, application/rss+xml, application/atom+xml, text/html, image/*, */*',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            Pragma: 'no-cache',
+            ...(isTradingViewTarget
+              ? {
+                  Origin: 'https://www.tradingview.com',
+                  Referer: 'https://www.tradingview.com/',
+                }
+              : {}),
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+        const loc = upstreamRes.headers.get('location');
+        if (!loc) break;
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      break;
+    }
+    if (!upstreamRes) {
+      return res.status(502).json({ error: 'Proxy fetch failed' });
+    }
+    const contentLength = Number(upstreamRes.headers.get('content-length') || 0);
+    if (contentLength > MAX_PROXY_BYTES) {
+      return res.status(413).json({ error: 'Upstream response exceeds maximum size limit' });
+    }
     const contentType = upstreamRes.headers.get('content-type') || 'application/json';
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     if (/^image\//i.test(contentType)) {
       const buf = Buffer.from(await upstreamRes.arrayBuffer());
+      if (buf.byteLength > MAX_PROXY_BYTES) {
+        return res.status(413).json({ error: 'Upstream image exceeds maximum size limit' });
+      }
       return res.status(upstreamRes.status).send(buf);
     }
     const text = await upstreamRes.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_PROXY_BYTES) {
+      return res.status(413).json({ error: 'Upstream payload exceeds maximum size limit' });
+    }
     return res.status(upstreamRes.status).send(text);
   } catch (err: any) {
     return res.status(502).json({ error: err?.message || 'Proxy fetch failed' });
@@ -477,47 +592,172 @@ interface ExtractScreenshotRequest {
   } | null;
 }
 
+const ALLOWED_IMAGE_FETCH_DOMAINS = [
+  'tradingview.com',
+  'supabase.co',
+  'supabase.in',
+  'imgur.com',
+  'cloudinary.com',
+  'discordapp.com',
+  'discordapp.net',
+  'ibb.co',
+  'postimg.cc',
+  'prnt.sc',
+];
+
+const MAX_EXTERNAL_IMAGE_BYTES = 12 * 1024 * 1024;
+
+function isPrivateOrBlockedHostname(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h.startsWith('fc') ||
+    h.startsWith('fd') ||
+    h.startsWith('fe80') ||
+    h.includes(':')
+  ) {
+    return true;
+  }
+  // Reject raw IPv4 / numeric IP literals
+  if (/^\d+(?:\.\d+){0,3}$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) {
+    return true;
+  }
+  return false;
+}
+
+function validateSafeExternalImageUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Format URL gambar tidak valid.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Hanya URL gambar HTTPS yang diizinkan.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL gambar tidak boleh menyertakan kredensial.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isPrivateOrBlockedHostname(host)) {
+    throw new Error('Domain gambar lokal/internal tidak diizinkan.');
+  }
+  const isAllowed = ALLOWED_IMAGE_FETCH_DOMAINS.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`)
+  );
+  if (!isAllowed) {
+    throw new Error(
+      `Domain gambar (${host}) tidak termasuk daftar sumber aman yang didukung (TradingView, Supabase Storage, Imgur, Cloudinary, Discord, ImgBB, PostImg).`
+    );
+  }
+  return parsed;
+}
+
+async function safeFetchExternalImageResponse(
+  initialUrl: string,
+  headers: Record<string, string>,
+  maxHops = 3
+): Promise<{ res: globalThis.Response; finalUrl: URL }> {
+  let currentUrl = validateSafeExternalImageUrl(initialUrl);
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    let res: globalThis.Response;
+    try {
+      res = await fetch(currentUrl.toString(), {
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error('Redirect gambar tidak memiliki alamat tujuan.');
+      }
+      if (hop === maxHops) {
+        throw new Error('Terlalu banyak redirect saat mengambil gambar.');
+      }
+      currentUrl = validateSafeExternalImageUrl(new URL(location, currentUrl).toString());
+      continue;
+    }
+
+    return { res, finalUrl: currentUrl };
+  }
+  throw new Error('Gagal mengunduh gambar dari URL.');
+}
+
+async function readBoundedImageBuffer(res: globalThis.Response): Promise<Buffer> {
+  const declaredLen = Number(res.headers.get('content-length') || 0);
+  if (declaredLen > MAX_EXTERNAL_IMAGE_BYTES) {
+    throw new Error('Ukuran gambar melebihi batas aman 12 MB.');
+  }
+  const arrayBuf = await res.arrayBuffer();
+  if (arrayBuf.byteLength > MAX_EXTERNAL_IMAGE_BYTES) {
+    throw new Error('Ukuran gambar melebihi batas aman 12 MB.');
+  }
+  return Buffer.from(arrayBuf);
+}
+
 /**
- * Fetch an image from an external URL (handles TradingView snapshot redirects/pages)
+ * Fetch an image from an external URL (handles TradingView snapshot redirects/pages safely)
  */
 async function fetchImageBufferFromUrl(url: string): Promise<{ buffer: Buffer; mimeType: string }> {
-  const parsedUrl = new URL(url);
+  const parsedUrl = validateSafeExternalImageUrl(url);
+  const hostLower = parsedUrl.hostname.toLowerCase();
+  const isTradingViewHost =
+    hostLower === 'tradingview.com' || hostLower.endsWith('.tradingview.com');
 
   // Fast-path: TradingView /x/<ID>/ shortlink maps directly to s3.tradingview.com/snapshots/<firstChar>/<ID>.png
-  if (parsedUrl.hostname.toLowerCase().includes('tradingview.com')) {
+  if (isTradingViewHost) {
     const xMatch = parsedUrl.pathname.match(/\/x\/([A-Za-z0-9]+)\/?/i);
     if (xMatch && xMatch[1]) {
       const id = xMatch[1];
       const directS3Url = `https://s3.tradingview.com/snapshots/${id.charAt(0).toLowerCase()}/${id}.png`;
-      const s3Res = await fetch(directS3Url, {
-        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*' },
-      });
-      if (s3Res.ok) {
-        const s3Mime = s3Res.headers.get('content-type') || 'image/png';
-        const arrayBuf = await s3Res.arrayBuffer();
-        return { buffer: Buffer.from(arrayBuf), mimeType: s3Mime.split(';')[0] };
+      try {
+        const { res: s3Res } = await safeFetchExternalImageResponse(directS3Url, {
+          'User-Agent': 'Mozilla/5.0',
+          Accept: 'image/*',
+        });
+        if (s3Res.ok) {
+          const s3Mime = (s3Res.headers.get('content-type') || 'image/png').split(';')[0].trim().toLowerCase();
+          if (s3Mime.startsWith('image/')) {
+            const buffer = await readBoundedImageBuffer(s3Res);
+            return { buffer, mimeType: s3Mime };
+          }
+        }
+      } catch {
+        // Fallback to TradingView page og:image fetch below
       }
     }
   }
 
-  // If user pasted a TradingView share link (e.g. https://www.tradingview.com/x/abcd/)
-  const res = await fetch(parsedUrl.toString(), {
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-    },
-    redirect: 'follow',
+  const { res, finalUrl } = await safeFetchExternalImageResponse(parsedUrl.toString(), {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
   });
 
   if (!res.ok) {
     throw new Error(`Gagal mengunduh gambar dari URL (Status ${res.status})`);
   }
 
-  const contentType = res.headers.get('content-type') || '';
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const finalHost = finalUrl.hostname.toLowerCase();
+  const isFinalTradingView =
+    finalHost === 'tradingview.com' || finalHost.endsWith('.tradingview.com');
 
-  // If HTML returned (e.g. TradingView preview page), scrape og:image
-  if (contentType.includes('text/html')) {
+  // Only allow HTML og:image scraping for official TradingView preview pages
+  if (contentType.includes('text/html') && isFinalTradingView) {
     const htmlText = await res.text();
     const ogImageMatch =
       htmlText.match(/<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i) ||
@@ -526,26 +766,29 @@ async function fetchImageBufferFromUrl(url: string): Promise<{ buffer: Buffer; m
 
     if (ogImageMatch && ogImageMatch[1]) {
       const realImageUrl = ogImageMatch[1];
-      const imgRes = await fetch(realImageUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          Accept: 'image/*',
-        },
+      const { res: imgRes } = await safeFetchExternalImageResponse(realImageUrl, {
+        'User-Agent': 'Mozilla/5.0',
+        Accept: 'image/*',
       });
       if (!imgRes.ok) {
-        throw new Error(`Gagal mengambil gambar snapshot TradingView dari ${realImageUrl}`);
+        throw new Error('Gagal mengambil gambar snapshot TradingView.');
       }
-      const imgMime = imgRes.headers.get('content-type') || 'image/png';
-      const arrayBuf = await imgRes.arrayBuffer();
-      return { buffer: Buffer.from(arrayBuf), mimeType: imgMime.split(';')[0] };
-    } else {
-      throw new Error('URL tidak mengarah langsung ke gambar ataupun snapshot TradingView yang valid.');
+      const imgMime = (imgRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!imgMime.startsWith('image/')) {
+        throw new Error('Respons snapshot TradingView bukan berupa file gambar.');
+      }
+      const buffer = await readBoundedImageBuffer(imgRes);
+      return { buffer, mimeType: imgMime };
     }
+    throw new Error('URL tidak mengarah langsung ke gambar ataupun snapshot TradingView yang valid.');
   }
 
-  const mimeType = contentType.split(';')[0] || 'image/png';
-  const arrayBuf = await res.arrayBuffer();
-  return { buffer: Buffer.from(arrayBuf), mimeType };
+  const mimeType = contentType.split(';')[0].trim();
+  if (!mimeType.startsWith('image/')) {
+    throw new Error('URL tidak mengarah langsung ke file gambar yang valid.');
+  }
+  const buffer = await readBoundedImageBuffer(res);
+  return { buffer, mimeType };
 }
 
 /**
@@ -1824,18 +2067,18 @@ function parseServerForexFactoryXml(xmlText: string): any[] {
     const dateMatch = datePart.match(/^(\d{2})-(\d{2})-(\d{4})$/);
     if (dateMatch) {
       const [, mm, dd, yyyy] = dateMatch;
-      let hours = 13;
-      let minutes = 30;
       const timeMatch = timePart.match(/^(\d{1,2}):(\d{2})(am|pm)$/i);
       if (timeMatch) {
-        hours = parseInt(timeMatch[1], 10);
-        minutes = parseInt(timeMatch[2], 10);
+        let hours = parseInt(timeMatch[1], 10);
+        const minutes = parseInt(timeMatch[2], 10);
         const ampm = timeMatch[3].toLowerCase();
         if (ampm === 'pm' && hours < 12) hours += 12;
         if (ampm === 'am' && hours === 12) hours = 0;
+        const pad = (n: number) => String(n).padStart(2, '0');
+        isoDate = `${yyyy}-${mm}-${dd}T${pad(hours)}:${pad(minutes)}:00Z`;
+      } else {
+        isoDate = usEasternWallTimeToUtcIso(parseInt(yyyy, 10), parseInt(mm, 10), parseInt(dd, 10), 8, 30);
       }
-      const pad = (n: number) => String(n).padStart(2, '0');
-      isoDate = `${yyyy}-${mm}-${dd}T${pad(hours)}:${pad(minutes)}:00Z`;
     }
 
     items.push({ title, country, date: isoDate, impact, forecast, previous, actual });
@@ -1953,9 +2196,13 @@ async function fetchForexFactoryCalendarViaGoogleSearch(): Promise<any[]> {
   });
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const calendarPrompt = `Today is ${todayIso}. Search the live web (ForexFactory / Investing.com US economic calendar for this week and next week) for upcoming and recent USD High-Impact, Medium-Impact, and key quantitative Low-Impact economic releases (such as CPI, Core CPI, PPI, Core PPI, NFP, Unemployment Rate, Average Hourly Earnings, FOMC, PCE, Core PCE, GDP, Retail Sales, ISM Manufacturing/Services PMI & Prices, Flash/Final Manufacturing & Services PMI, ADP Non-Farm Employment Change, Unemployment Claims, JOLTS, Challenger Job Cuts, Chicago PMI, Durable Goods, Factory Orders, Personal Spending/Income, Import Prices). Exclude Fed speeches and oil/gas inventory reports.
+  const usTz = getUsEasternTimezoneInfo();
+  const sampleStandardUtc = usTz.isDst ? '12:30:00Z' : '13:30:00Z';
+  const sampleFomcUtc = usTz.isDst ? '18:00:00Z' : '19:00:00Z';
+  const calendarPrompt = `Today is ${todayIso}. Active US Eastern Timezone is ${usTz.abbr} (UTC${usTz.offsetIso}): standard 08:30 AM ET US releases equal ${sampleStandardUtc} (${usTz.standardDataWibLabel}) and 02:00 PM ET FOMC decisions equal ${sampleFomcUtc} (${usTz.fomcDecisionWibLabel}).
+Search the live web (ForexFactory / Investing.com US economic calendar for this week and next week) for upcoming and recent USD High-Impact, Medium-Impact, and key quantitative Low-Impact economic releases (such as CPI, Core CPI, PPI, Core PPI, NFP, Unemployment Rate, Average Hourly Earnings, FOMC, PCE, Core PCE, GDP, Retail Sales, ISM Manufacturing/Services PMI & Prices, Flash/Final Manufacturing & Services PMI, ADP Non-Farm Employment Change, Unemployment Claims, JOLTS, Challenger Job Cuts, Chicago PMI, Durable Goods, Factory Orders, Personal Spending/Income, Import Prices). Exclude Fed speeches and oil/gas inventory reports.
 Return ONLY a valid JSON array (no markdown fences) where each object has:
-{ "title": string, "country": "USD", "date": "ISO-8601 UTC timestamp e.g. 2026-11-13T13:30:00Z", "impact": "High" | "Medium" | "Low", "previous": string, "forecast": string, "actual": string }
+{ "title": string, "country": "USD", "date": "ISO-8601 UTC timestamp matching exact US ${usTz.abbr} release time, e.g. ${todayIso}T${sampleStandardUtc}", "impact": "High" | "Medium" | "Low", "previous": string, "forecast": string, "actual": string }
 CRITICAL RULE: Do NOT invent or fabricate numbers. Only include events whose exact Previous and Forecast (and Actual if released) are verified from live search results. If no verified calendar figures are found, return [].`;
 
   for (const model of candidateModels) {
@@ -2118,9 +2365,9 @@ async function fetchServerYahooFedFundsAndTbillQuotes(
 
 /**
  * Live CME FedWatch Tool fetcher via Gemini Google Search Grounding (`googleSearch`)
- * specifically targeting the December 2026 FOMC meeting ("FOMC Desember 2026"),
- * with automatic real-time fallback to live 30-Day Fed Funds Futures (`ZQ=F`, `100 - price`)
- * and 13-Week T-Bill (`^IRX`) quotes so FOMC Desember 2026 probabilities are never empty.
+ * targeting the next official upcoming FOMC meeting (automatically rolled over after 15:00 ET
+ * on each meeting's decision day), with automatic real-time fallback to live 30-Day Fed Funds
+ * Futures (`ZQ=F`, `100 - price`) and 13-Week T-Bill (`^IRX`) quotes.
  */
 async function fetchLiveCmeFedWatchWithGrounding(
   forceRefresh = false,
@@ -2129,6 +2376,7 @@ async function fetchLiveCmeFedWatchWithGrounding(
   if (
     cachedCmeFedWatch &&
     cachedCmeFedWatch.data.isAvailable &&
+    !isFedWatchMeetingStale(cachedCmeFedWatch.data) &&
     ((!forceRefresh && Date.now() - cachedCmeFedWatch.fetchedAt < 4 * 60 * 60 * 1000) ||
       (forceRefresh && Date.now() - cachedCmeFedWatch.fetchedAt < 15 * 60 * 1000))
   ) {
@@ -2146,7 +2394,9 @@ async function fetchLiveCmeFedWatchWithGrounding(
       cachedCmeFedWatch = { fetchedAt: Date.now(), data: backup };
       return backup;
     }
-    return cachedCmeFedWatch?.data?.isAvailable ? cachedCmeFedWatch.data : backup;
+    return cachedCmeFedWatch?.data?.isAvailable && !isFedWatchMeetingStale(cachedCmeFedWatch.data)
+      ? cachedCmeFedWatch.data
+      : backup;
   }
 
   const candidateModels = NEWS_MODEL_CASCADE;
@@ -2161,24 +2411,25 @@ async function fetchLiveCmeFedWatchWithGrounding(
 
   const upcomingFomc = getUpcomingFomcMeetingInfo();
   const todayIso = new Date().toISOString().slice(0, 10);
-  const fedWatchPrompt = `Today is ${todayIso}. Search for the latest CME FedWatch Tool target rate probabilities for the next upcoming FOMC meeting (${upcomingFomc.searchPhraseEn} / ${upcomingFomc.labelId}).
+  const fedWatchPrompt = `Today is ${todayIso}. Search for the latest CME FedWatch Tool target rate probabilities STRICTLY for the NEXT upcoming FOMC meeting: ${upcomingFomc.searchPhraseEn} / ${upcomingFomc.labelId} (decision scheduled at ${upcomingFomc.decisionIso}, 14:00 US ${upcomingFomc.etAbbr}).
+IMPORTANT: Do NOT return probabilities from any past/already-completed FOMC meeting. Only return probabilities for ${upcomingFomc.searchPhraseEn}.
 Extract the exact percentages (with 1 decimal place, e.g. XX.X) for:
 - Rate Hike (+25 bps or more): hikeProbability
 - Hold (Unchanged): holdProbability
 - Rate Cut (-25 bps or more): cutProbability
-- Target Meeting: "${upcomingFomc.labelId}" (or the exact upcoming FOMC meeting month found in CME FedWatch Tool)
+- Target Meeting: "${upcomingFomc.labelId}"
 
 Return ONLY a valid JSON object (no markdown fences) with these exact fields:
 {
   "isAvailable": boolean,
-  "fomcMeetingDate": "string (e.g. '${upcomingFomc.labelId}')",
+  "fomcMeetingDate": "string (must be '${upcomingFomc.labelId}')",
   "targetRateRange": "string (current or target federal funds rate range e.g. '450-475 bps' or '')",
-  "hikeProbability": number or null (0 to 100, probability of Rate Hike +25 bps or more, e.g. 90.0),
-  "holdProbability": number or null (0 to 100, probability of Hold / Unchanged, e.g. 10.0),
-  "cutProbability": number or null (0 to 100, probability of Rate Cut -25 bps or more, e.g. 0.0),
+  "hikeProbability": number or null (0 to 100, probability of Rate Hike +25 bps or more),
+  "holdProbability": number or null (0 to 100, probability of Hold / Unchanged),
+  "cutProbability": number or null (0 to 100, probability of Rate Cut -25 bps or more),
   "hawkishShiftDetected": boolean (true if probabilities shifted toward Rate Hike / Hold)
 }
-CRITICAL RULE: Do not invent numbers. If search results do not contain the exact percentage figures, set "isAvailable": false so our live 30-Day Fed Funds Futures (ZQ=F) and ^IRX calculator provides the real-time implied rate probabilities.`;
+CRITICAL RULE: Do not invent numbers. If search results do not contain the exact percentage figures for ${upcomingFomc.searchPhraseEn}, set "isAvailable": false so our live 30-Day Fed Funds Futures (ZQ=F) and ^IRX calculator provides the real-time implied rate probabilities.`;
 
   for (const model of candidateModels) {
     const cooldownUntil = newsGroundingQuotaCooldownUntilByModel.get(model) || 0;
@@ -2223,14 +2474,18 @@ CRITICAL RULE: Do not invent numbers. If search results do not contain the exact
           Number.isFinite(holdVal) &&
           cutVal + holdVal + (Number.isFinite(hikeVal) ? hikeVal : 0) > 0
         ) {
-          const futuresData = await futuresBackupPromise;
-          const resolvedMeetingLabel =
+          const rawMeetingLabel =
             typeof parsed.fomcMeetingDate === 'string' && parsed.fomcMeetingDate.trim()
               ? parsed.fomcMeetingDate.trim()
               : upcomingFomc.labelId;
+          // Reject stale/past FOMC meeting payloads from search results
+          if (isFedWatchMeetingStale({ fomcMeetingDate: rawMeetingLabel })) {
+            continue;
+          }
+          const futuresData = await futuresBackupPromise;
           const evaluated = evaluateCmeFedWatchScoring({
             isAvailable: true,
-            fomcMeetingDate: resolvedMeetingLabel,
+            fomcMeetingDate: upcomingFomc.labelId,
             targetRateRange: String(
               parsed.targetRateRange || parsed.targetRateBps || futuresData.targetRateRange || ''
             ),
@@ -2826,17 +3081,9 @@ async function fetchForexFactoryUsdCalendar(): Promise<MacroCalendarEvent[]> {
       const impact: 'High' | 'Medium' | 'Low' =
         rawImpact === 'High' ? 'High' : rawImpact === 'Low' ? 'Low' : 'Medium';
 
-      let isoDate = new Date().toISOString();
-      if (item.date) {
-        try {
-          const parsed = new Date(item.date);
-          if (!isNaN(parsed.getTime())) {
-            isoDate = parsed.toISOString();
-          }
-        } catch {
-          isoDate = String(item.date);
-        }
-      }
+      const isoDate = item.date
+        ? normalizeUsCalendarTimestampToUtcIso(String(item.date))
+        : new Date().toISOString();
 
       const evMs = new Date(isoDate).getTime();
       const isReleased = Number.isFinite(evMs) && evMs <= Date.now() + 2 * 60 * 1000;
@@ -4923,7 +5170,7 @@ app.post('/api/macro-news/analyze', async (req, res) => {
                     },
                     dynamicPivotTriggered: {
                       type: Type.BOOLEAN,
-                      description: 'True if Dynamic Pivot Rule (Aturan Pindah Haluan) flipped bias to 1-Way SELL',
+                      description: 'True if Dynamic Directional Shift flipped bias to 1-Way SELL',
                     },
                     topBreakingEvalId: {
                       type: Type.STRING,
@@ -5137,14 +5384,6 @@ app.post('/api/macro-news/analyze', async (req, res) => {
         }
       : null;
 
-    const isStrongOneWayBias = buyProb >= 60 || sellProb >= 60;
-    const t5ExecutionTacticId = isStrongOneWayBias
-      ? 'BIAS 1 ARAH KUAT (FINAL T-5M) — Siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis, gunakan SL ketat.'
-      : 'POTENSI SPIKE 2 ARAH / WHIPSAW (FINAL T-5M) — Tahan entry sebelum rilis; biarkan likuiditas 1–2 menit pertama tersapu terlebih dahulu.';
-    const t5ExecutionTacticEn = isStrongOneWayBias
-      ? 'STRONG 1-WAY BIAS (FINAL T-5M) — Prepare setup and lot calculation at M1/M5 structure zones before release second, use tight SL.'
-      : 'TWO-WAY SPIKE / WHIPSAW RISK (FINAL T-5M) — Hold entry before release; let the first 1–2 minutes of liquidity sweep settle first.';
-
     const baseDualHorizon = computeDualHorizonAnalysis({
       breakingNews: feeds.breakingNews,
       goldPositioning:
@@ -5162,6 +5401,15 @@ app.post('/api/macro-news/analyze', async (req, res) => {
       simultaneousAlignment: baseMatrix.simultaneousAlignment,
       calendarEvents: feeds.calendarEvents,
     });
+
+    const syncedTactic = buildSynchronizedExecutionTactic({
+      dominantBias,
+      buyProbability: buyProb,
+      sellProbability: sellProb,
+      movementType: baseDualHorizon.movementType,
+      simultaneousAlignment: baseMatrix.simultaneousAlignment,
+    });
+    const { isStrongOneWayBias, t5ExecutionTacticId, t5ExecutionTacticEn } = syncedTactic;
 
     const updatedDualHorizon = {
       ...baseDualHorizon,

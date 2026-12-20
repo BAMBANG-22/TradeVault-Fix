@@ -811,7 +811,7 @@ function makeBaseIntermarket(
   assert.equal(regSnap.scenarioMatrix.dynamicPivotType, 'HAWKISH_OVERRIDE');
   assert.equal(regSnap.scenarioMatrix.dominantBias, 'SELL');
 
-  console.log('✓ PASS [9]: Dynamic Pivot ("Pindah Haluan") hawkish override regression parity preserved');
+  console.log('✓ PASS [9]: Dynamic Pivot ("Perubahan Arah") hawkish override regression parity preserved');
 }
 
 console.log('\n=== ALL WAVE 1 MACRO UPGRADE TESTS PASSED ===');

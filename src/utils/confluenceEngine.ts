@@ -8,6 +8,54 @@ import {
   computeMonthlySeasonalityStats,
   type MonthlySeasonalityStats,
 } from '../data/xauusdSeasonality';
+import {
+  classifyMarketRegime,
+  detectSnrZones,
+  buildSnrLimitGroupsForSide,
+  evaluateHighImpactNewsGuard,
+  sanitizeMt5PriceOffset,
+  roundPrice1,
+  roundPrice2,
+  SIGNAL_STRATEGY_MODE_STORAGE_KEY,
+  SIGNAL_STRATEGY_MODE_CHANGE_EVENT,
+  MT5_PRICE_OFFSET_STORAGE_KEY,
+  MT5_PRICE_OFFSET_CHANGE_EVENT,
+  loadStoredSignalStrategyMode,
+  saveStoredSignalStrategyMode,
+  loadStoredMt5PriceOffset,
+  saveStoredMt5PriceOffset,
+  type SignalStrategyMode,
+  type ActiveSignalMethod,
+  type MarketRegimeType,
+  type MarketRegimeAnalysis,
+  type SnrZoneCluster,
+  type SnrRangeMap,
+  type HighImpactNewsGuardState,
+  type NewsCalendarEventLite,
+} from './snrRegimeEngine';
+
+export {
+  SIGNAL_STRATEGY_MODE_STORAGE_KEY,
+  SIGNAL_STRATEGY_MODE_CHANGE_EVENT,
+  MT5_PRICE_OFFSET_STORAGE_KEY,
+  MT5_PRICE_OFFSET_CHANGE_EVENT,
+  loadStoredSignalStrategyMode,
+  saveStoredSignalStrategyMode,
+  loadStoredMt5PriceOffset,
+  saveStoredMt5PriceOffset,
+  sanitizeMt5PriceOffset,
+  classifyMarketRegime,
+  detectSnrZones,
+  evaluateHighImpactNewsGuard,
+  type SignalStrategyMode,
+  type ActiveSignalMethod,
+  type MarketRegimeType,
+  type MarketRegimeAnalysis,
+  type SnrZoneCluster,
+  type SnrRangeMap,
+  type HighImpactNewsGuardState,
+  type NewsCalendarEventLite,
+};
 
 export type TradingConfluenceMode = 'SWING' | 'SCALP';
 export type ConfluenceViewMode = 'BASIC' | 'FULL';
@@ -626,9 +674,27 @@ export function calculateAstronacciCycle(
   };
 }
 
+function getScalePrecisionParams(refPrice: number) {
+  if (refPrice >= 500) {
+    return { decimals: 2, minScale: 0.5, minRangeEps: 0.01 };
+  }
+  if (refPrice >= 20) {
+    return {
+      decimals: 3,
+      minScale: Math.max(0.005, refPrice * 0.00015),
+      minRangeEps: Math.max(0.0005, refPrice * 0.00001),
+    };
+  }
+  return {
+    decimals: 5,
+    minScale: Math.max(0.00005, refPrice * 0.00015),
+    minRangeEps: Math.max(0.000005, refPrice * 0.00001),
+  };
+}
+
 /**
  * Computes effective activity series: uses exact tick/exchange volume when present,
- * or falls back cleanly to candle range (high - low) for spot XAU/USD feeds with volume === 0.
+ * or falls back cleanly to candle range (high - low) for spot feeds with volume === 0.
  */
 function resolveEffectiveVolumes(candles: ConfluenceCandle[]): {
   volumes: number[];
@@ -644,7 +710,9 @@ function resolveEffectiveVolumes(candles: ConfluenceCandle[]): {
       hasRealVolume: true,
     };
   }
-  const rangeProxy = candles.map((c) => Math.max(0.01, c.high - c.low));
+  const refPrice = candles[candles.length - 1]?.close ?? 100;
+  const eps = getScalePrecisionParams(refPrice).minRangeEps;
+  const rangeProxy = candles.map((c) => Math.max(eps, c.high - c.low));
   return { volumes: rangeProxy, hasRealVolume: false };
 }
 
@@ -658,8 +726,10 @@ function computeSma(values: number[], period: number, endExclusive?: number): nu
 }
 
 export function computeAtr14(candles: ConfluenceCandle[]): number {
+  const refPrice = candles[candles.length - 1]?.close ?? 100;
+  const { decimals, minScale } = getScalePrecisionParams(refPrice);
   if (candles.length < 2) {
-    return candles[0] ? Math.max(0.5, candles[0].high - candles[0].low) : 5;
+    return candles[0] ? Math.max(minScale, candles[0].high - candles[0].low) : 5;
   }
   const trs: number[] = [];
   for (let i = 1; i < candles.length; i++) {
@@ -674,7 +744,7 @@ export function computeAtr14(candles: ConfluenceCandle[]): number {
   }
   const recent = trs.slice(-14);
   const avg = recent.reduce((acc, v) => acc + v, 0) / Math.max(1, recent.length);
-  return Number(Math.max(0.5, avg).toFixed(2));
+  return Number(Math.max(minScale, avg).toFixed(decimals));
 }
 
 export interface HtfStructuralConstraint {
@@ -724,8 +794,9 @@ export function scanDirectionalHealthyOrderBlock(
     };
   }
 
-  const safeAtr = Math.max(0.5, atr14);
-  const span = Math.max(0.5, rangeHigh - rangeLow);
+  const { decimals, minScale, minRangeEps } = getScalePrecisionParams(fallbackPrice || 100);
+  const safeAtr = Math.max(minScale, atr14);
+  const span = Math.max(minScale, rangeHigh - rangeLow);
   const startIdx = Math.max(1, candles.length - 150);
   const endIdx = candles.length - 3; // Need C[i], C[i+1], C[i+2]
 
@@ -736,7 +807,7 @@ export function scanDirectionalHealthyOrderBlock(
     const cImp = candles[i + 1];
     const cFvg = candles[i + 2];
 
-    const impRange = Math.max(0.01, cImp.high - cImp.low);
+    const impRange = Math.max(minRangeEps, cImp.high - cImp.low);
     const impBody = Math.abs(cImp.close - cImp.open);
     const bodyRatio = impBody / impRange;
 
@@ -752,10 +823,10 @@ export function scanDirectionalHealthyOrderBlock(
       const laterBars = candles.slice(i + 3, Math.max(i + 3, candles.length - 1));
       const isUnmitigated = laterBars.every((b) => b.low >= cOb.low);
 
-      const obLow = Number(cOb.low.toFixed(2));
-      const obHigh = Number(Math.max(cOb.open, cOb.close, cOb.low + Math.min(cOb.high - cOb.low, safeAtr * 0.85)).toFixed(2));
-      const fvgLow = Number(cOb.high.toFixed(2));
-      const fvgHigh = Number(Math.max(cOb.high, cFvg.low).toFixed(2));
+      const obLow = Number(cOb.low.toFixed(decimals));
+      const obHigh = Number(Math.max(cOb.open, cOb.close, cOb.low + Math.min(cOb.high - cOb.low, safeAtr * 0.85)).toFixed(decimals));
+      const fvgLow = Number(cOb.high.toFixed(decimals));
+      const fvgHigh = Number(Math.max(cOb.high, cFvg.low).toFixed(decimals));
 
       const isInDiscountOrEq = obLow <= rangeLow + span * 0.62;
       const isHealthySmcOb =
@@ -774,20 +845,20 @@ export function scanDirectionalHealthyOrderBlock(
       let diagnosticNoteId = '';
       let diagnosticNoteEn = '';
       if (isHealthySmcOb) {
-        diagnosticNoteId = `Bullish OB Sehat ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Memiliki FVG ($${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(2)}) & tidak ter-sweep oleh candle impulsif setelahnya.`;
-        diagnosticNoteEn = `Healthy Bullish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Followed by FVG ($${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(2)}) & not swept by the impulsive candle.`;
+        diagnosticNoteId = `Bullish OB Sehat ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Memiliki FVG ($${fvgLow.toFixed(decimals)}–$${fvgHigh.toFixed(decimals)}) & tidak ter-sweep oleh candle impulsif setelahnya.`;
+        diagnosticNoteEn = `Healthy Bullish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Followed by FVG ($${fvgLow.toFixed(decimals)}–$${fvgHigh.toFixed(decimals)}) & not swept by the impulsive candle.`;
       } else if (!notSweptByImpulsiveCandle) {
-        diagnosticNoteId = `Bullish OB Tidak Murni ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Ekor OB sudah ter-liquidity sweep oleh candle impulsif setelahnya ($${cImp.low.toFixed(2)} < $${cOb.low.toFixed(2)}).`;
-        diagnosticNoteEn = `Impure Bullish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): OB low was liquidity-swept by the subsequent impulsive candle ($${cImp.low.toFixed(2)} < $${cOb.low.toFixed(2)}).`;
+        diagnosticNoteId = `Bullish OB Tidak Murni ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Ekor OB sudah ter-liquidity sweep oleh candle impulsif setelahnya ($${cImp.low.toFixed(decimals)} < $${cOb.low.toFixed(decimals)}).`;
+        diagnosticNoteEn = `Impure Bullish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): OB low was liquidity-swept by the subsequent impulsive candle ($${cImp.low.toFixed(decimals)} < $${cOb.low.toFixed(decimals)}).`;
       } else if (!hasFvgAfter) {
-        diagnosticNoteId = `Bullish OB Lemah ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Tidak meninggalkan FVG setelahnya (C3 langsung menutup celah ke $${cFvg.low.toFixed(2)}).`;
-        diagnosticNoteEn = `Weak Bullish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): No FVG left after the OB (C3 closed the gap to $${cFvg.low.toFixed(2)}).`;
+        diagnosticNoteId = `Bullish OB Lemah ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Tidak meninggalkan FVG setelahnya (C3 langsung menutup celah ke $${cFvg.low.toFixed(decimals)}).`;
+        diagnosticNoteEn = `Weak Bullish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): No FVG left after the OB (C3 closed the gap to $${cFvg.low.toFixed(decimals)}).`;
       } else if (!isUnmitigated) {
-        diagnosticNoteId = `Bullish OB Sudah Terpakai ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Zona OB telah tersapu/termitigasi oleh candle berikutnya.`;
-        diagnosticNoteEn = `Mitigated Bullish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): OB zone was already swept by later candles.`;
+        diagnosticNoteId = `Bullish OB Sudah Terpakai ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Zona OB telah tersapu/termitigasi oleh candle berikutnya.`;
+        diagnosticNoteEn = `Mitigated Bullish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): OB zone was already swept by later candles.`;
       } else {
-        diagnosticNoteId = `Bullish OB Standar ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Dorongan candle impulsif kurang dominan.`;
-        diagnosticNoteEn = `Standard Bullish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Moderate displacement body.`;
+        diagnosticNoteId = `Bullish OB Standar ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Dorongan candle impulsif kurang dominan.`;
+        diagnosticNoteEn = `Standard Bullish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Moderate displacement body.`;
       }
 
       if (!bestCandidate || qualityRank >= bestCandidate.qualityRank) {
@@ -820,10 +891,10 @@ export function scanDirectionalHealthyOrderBlock(
       const laterBars = candles.slice(i + 3, Math.max(i + 3, candles.length - 1));
       const isUnmitigated = laterBars.every((b) => b.high <= cOb.high);
 
-      const obHigh = Number(cOb.high.toFixed(2));
-      const obLow = Number(Math.min(cOb.open, cOb.close, cOb.high - Math.min(cOb.high - cOb.low, safeAtr * 0.85)).toFixed(2));
-      const fvgLow = Number(Math.min(cOb.low, cFvg.high).toFixed(2));
-      const fvgHigh = Number(cOb.low.toFixed(2));
+      const obHigh = Number(cOb.high.toFixed(decimals));
+      const obLow = Number(Math.min(cOb.open, cOb.close, cOb.high - Math.min(cOb.high - cOb.low, safeAtr * 0.85)).toFixed(decimals));
+      const fvgLow = Number(Math.min(cOb.low, cFvg.high).toFixed(decimals));
+      const fvgHigh = Number(cOb.low.toFixed(decimals));
 
       const isInPremiumOrEq = obHigh >= rangeLow + span * 0.38;
       const isHealthySmcOb =
@@ -841,20 +912,20 @@ export function scanDirectionalHealthyOrderBlock(
       let diagnosticNoteId = '';
       let diagnosticNoteEn = '';
       if (isHealthySmcOb) {
-        diagnosticNoteId = `Bearish OB Sehat ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Memiliki FVG ($${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(2)}) & tidak ter-sweep oleh candle impulsif setelahnya.`;
-        diagnosticNoteEn = `Healthy Bearish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Followed by FVG ($${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(2)}) & not swept by the impulsive candle.`;
+        diagnosticNoteId = `Bearish OB Sehat ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Memiliki FVG ($${fvgLow.toFixed(decimals)}–$${fvgHigh.toFixed(decimals)}) & tidak ter-sweep oleh candle impulsif setelahnya.`;
+        diagnosticNoteEn = `Healthy Bearish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Followed by FVG ($${fvgLow.toFixed(decimals)}–$${fvgHigh.toFixed(decimals)}) & not swept by the impulsive candle.`;
       } else if (!notSweptByImpulsiveCandle) {
-        diagnosticNoteId = `Bearish OB Tidak Murni ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Ekor OB sudah ter-liquidity sweep oleh candle impulsif setelahnya ($${cImp.high.toFixed(2)} > $${cOb.high.toFixed(2)}).`;
-        diagnosticNoteEn = `Impure Bearish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): OB high was liquidity-swept by the subsequent impulsive candle ($${cImp.high.toFixed(2)} > $${cOb.high.toFixed(2)}).`;
+        diagnosticNoteId = `Bearish OB Tidak Murni ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Ekor OB sudah ter-liquidity sweep oleh candle impulsif setelahnya ($${cImp.high.toFixed(decimals)} > $${cOb.high.toFixed(decimals)}).`;
+        diagnosticNoteEn = `Impure Bearish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): OB high was liquidity-swept by the subsequent impulsive candle ($${cImp.high.toFixed(decimals)} > $${cOb.high.toFixed(decimals)}).`;
       } else if (!hasFvgAfter) {
-        diagnosticNoteId = `Bearish OB Lemah ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Tidak meninggalkan FVG setelahnya (C3 langsung menutup celah ke $${cFvg.high.toFixed(2)}).`;
-        diagnosticNoteEn = `Weak Bearish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): No FVG left after the OB (C3 closed the gap to $${cFvg.high.toFixed(2)}).`;
+        diagnosticNoteId = `Bearish OB Lemah ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Tidak meninggalkan FVG setelahnya (C3 langsung menutup celah ke $${cFvg.high.toFixed(decimals)}).`;
+        diagnosticNoteEn = `Weak Bearish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): No FVG left after the OB (C3 closed the gap to $${cFvg.high.toFixed(decimals)}).`;
       } else if (!isUnmitigated) {
-        diagnosticNoteId = `Bearish OB Sudah Terpakai ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Zona OB telah tersapu/termitigasi oleh candle berikutnya.`;
-        diagnosticNoteEn = `Mitigated Bearish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): OB zone was already swept by later candles.`;
+        diagnosticNoteId = `Bearish OB Sudah Terpakai ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Zona OB telah tersapu/termitigasi oleh candle berikutnya.`;
+        diagnosticNoteEn = `Mitigated Bearish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): OB zone was already swept by later candles.`;
       } else {
-        diagnosticNoteId = `Bearish OB Standar ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Dorongan candle impulsif kurang dominan.`;
-        diagnosticNoteEn = `Standard Bearish OB ($${obLow.toFixed(2)}–$${obHigh.toFixed(2)}): Moderate displacement body.`;
+        diagnosticNoteId = `Bearish OB Standar ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Dorongan candle impulsif kurang dominan.`;
+        diagnosticNoteEn = `Standard Bearish OB ($${obLow.toFixed(decimals)}–$${obHigh.toFixed(decimals)}): Moderate displacement body.`;
       }
 
       if (!bestCandidate || qualityRank >= bestCandidate.qualityRank) {
@@ -886,12 +957,12 @@ export function scanDirectionalHealthyOrderBlock(
 
   const defaultObLow =
     direction === 'BULLISH'
-      ? Number(rangeLow.toFixed(2))
-      : Number((rangeHigh - Math.min(span * 0.18, safeAtr * 0.8)).toFixed(2));
+      ? Number(rangeLow.toFixed(decimals))
+      : Number((rangeHigh - Math.min(span * 0.18, safeAtr * 0.8)).toFixed(decimals));
   const defaultObHigh =
     direction === 'BULLISH'
-      ? Number((rangeLow + Math.min(span * 0.18, safeAtr * 0.8)).toFixed(2))
-      : Number(rangeHigh.toFixed(2));
+      ? Number((rangeLow + Math.min(span * 0.18, safeAtr * 0.8)).toFixed(decimals))
+      : Number(rangeHigh.toFixed(decimals));
 
   return {
     detected: false,
@@ -1028,16 +1099,19 @@ export function analyzeTimeframeSmc(
   const prevSl = swingLows[swingLows.length - 2];
 
   // Structural Range Bounds (Major Swing High & Swing Low)
+  const scaleCfg = getScalePrecisionParams(lastCandle.close || 100);
+  const dec = scaleCfg.decimals;
+  const minSpan = scaleCfg.minScale;
   const majorHigh = Math.max(latestSh?.price ?? fallbackHigh, prevSh?.price ?? fallbackHigh, fallbackHigh);
   const majorLow = Math.min(latestSl?.price ?? fallbackLow, prevSl?.price ?? fallbackLow, fallbackLow);
-  const swingHigh = Number((latestSh?.price ?? majorHigh).toFixed(2));
-  const swingLow = Number((latestSl?.price ?? majorLow).toFixed(2));
+  const swingHigh = Number((latestSh?.price ?? majorHigh).toFixed(dec));
+  const swingLow = Number((latestSl?.price ?? majorLow).toFixed(dec));
 
-  const rangeHigh = Math.max(swingHigh, swingLow + 0.5);
-  const rangeLow = Math.min(swingLow, rangeHigh - 0.5);
-  const span = Math.max(0.5, rangeHigh - rangeLow);
+  const rangeHigh = Math.max(swingHigh, swingLow + minSpan);
+  const rangeLow = Math.min(swingLow, rangeHigh - minSpan);
+  const span = Math.max(minSpan, rangeHigh - rangeLow);
 
-  const equilibrium = Number(((rangeHigh + rangeLow) / 2).toFixed(2));
+  const equilibrium = Number(((rangeHigh + rangeLow) / 2).toFixed(dec));
   const currentPrice = lastCandle.close;
   const rawPosPct = ((currentPrice - rangeLow) / span) * 100;
   const positionPct = Number(clamp(rawPosPct, 0, 100).toFixed(1));
@@ -1108,14 +1182,14 @@ export function analyzeTimeframeSmc(
   // Protected Structural Level (HL for Bullish, LH for Bearish)
   const protectedSwingPrice =
     structureBias === 'BULLISH'
-      ? Number(rangeLow.toFixed(2))
+      ? Number(rangeLow.toFixed(dec))
       : structureBias === 'BEARISH'
-      ? Number(rangeHigh.toFixed(2))
+      ? Number(rangeHigh.toFixed(dec))
       : equilibrium;
   const protectedSwingType: StructuralLockContext['protectedSwingType'] =
     structureBias === 'BULLISH' ? 'HL' : structureBias === 'BEARISH' ? 'LH' : 'RANGE_BOUND';
   const opposingTargetPrice =
-    structureBias === 'BULLISH' ? Number(rangeHigh.toFixed(2)) : Number(rangeLow.toFixed(2));
+    structureBias === 'BULLISH' ? Number(rangeHigh.toFixed(dec)) : Number(rangeLow.toFixed(dec));
 
   // Principle 1: Dynamic POI Hierarchy (Layer 1: Decisional FVG + Fibo OTE 0.57-0.70 vs Layer 2: Extreme OB)
   const effectiveDirection = structureBias === 'BEARISH' ? 'BEARISH' : 'BULLISH';
@@ -1127,19 +1201,19 @@ export function analyzeTimeframeSmc(
   if (effectiveDirection === 'BEARISH') {
     // Bearish retracement upward from rangeLow toward rangeHigh:
     // Layer 1 (Fibo OTE 0.57 - 0.70 retracement from rangeLow)
-    oteLow = Number((rangeLow + 0.57 * span).toFixed(2));
-    oteHigh = Number((rangeLow + 0.70 * span).toFixed(2));
+    oteLow = Number((rangeLow + 0.57 * span).toFixed(dec));
+    oteHigh = Number((rangeLow + 0.70 * span).toFixed(dec));
     // Layer 2 (Extreme Supply OB at 0.82 - 0.98 near Swing High)
-    extremeObLow = Number((rangeLow + 0.82 * span).toFixed(2));
-    extremeObHigh = Number(rangeHigh.toFixed(2));
+    extremeObLow = Number((rangeLow + 0.82 * span).toFixed(dec));
+    extremeObHigh = Number(rangeHigh.toFixed(dec));
   } else {
     // Bullish retracement downward from rangeHigh toward rangeLow:
     // Layer 1 (Fibo OTE 0.57 - 0.70 retracement from rangeHigh)
-    oteLow = Number((rangeHigh - 0.70 * span).toFixed(2));
-    oteHigh = Number((rangeHigh - 0.57 * span).toFixed(2));
+    oteLow = Number((rangeHigh - 0.70 * span).toFixed(dec));
+    oteHigh = Number((rangeHigh - 0.57 * span).toFixed(dec));
     // Layer 2 (Extreme Demand OB at 0.82 - 1.00 near Swing Low)
-    extremeObLow = Number(rangeLow.toFixed(2));
-    extremeObHigh = Number((rangeHigh - 0.82 * span).toFixed(2));
+    extremeObLow = Number(rangeLow.toFixed(dec));
+    extremeObHigh = Number((rangeHigh - 0.82 * span).toFixed(dec));
   }
 
   // Scan recent 30 candles for a real 3-candle Fair Value Gap (FVG) near the Decisional 0.45-0.75 zone
@@ -1156,8 +1230,8 @@ export function analyzeTimeframeSmc(
       const gapMid = (gapLow + gapHigh) / 2;
       if (gapMid >= rangeLow + 0.22 * span && gapMid <= equilibrium) {
         fvgDetected = true;
-        fvgLow = Number(Math.min(oteLow, gapLow).toFixed(2));
-        fvgHigh = Number(Math.max(oteHigh, gapHigh).toFixed(2));
+        fvgLow = Number(Math.min(oteLow, gapLow).toFixed(dec));
+        fvgHigh = Number(Math.max(oteHigh, gapHigh).toFixed(dec));
       }
     } else if (effectiveDirection === 'BEARISH' && nextC.high < prevC.low) {
       const gapLow = nextC.high;
@@ -1165,8 +1239,8 @@ export function analyzeTimeframeSmc(
       const gapMid = (gapLow + gapHigh) / 2;
       if (gapMid >= equilibrium && gapMid <= rangeLow + 0.78 * span) {
         fvgDetected = true;
-        fvgLow = Number(Math.min(oteLow, gapLow).toFixed(2));
-        fvgHigh = Number(Math.max(oteHigh, gapHigh).toFixed(2));
+        fvgLow = Number(Math.min(oteLow, gapLow).toFixed(dec));
+        fvgHigh = Number(Math.max(oteHigh, gapHigh).toFixed(dec));
       }
     }
   }
@@ -1198,12 +1272,12 @@ export function analyzeTimeframeSmc(
         inducement = {
           detected: true,
           swept: wasSwept,
-          price: Number(c.low.toFixed(2)),
+          price: Number(c.low.toFixed(dec)),
           type: 'BULLISH_TRAP',
           isInternalPullback: true,
           noteId: wasSwept
-            ? `IDM Internal ($${c.low.toFixed(2)}, <50% EQ) SUDAH TERSAPU — likuiditas ritel telah diambil menuju POI.`
-            : `IDM Internal @ $${c.low.toFixed(2)} (<50% EQ) belum tersapu — rawan disapu dulu sebelum memantul di FVG/OTE.`,
+            ? `IDM Internal ($${c.low.toFixed(dec)}, <50% EQ) SUDAH TERSAPU — likuiditas ritel telah diambil menuju POI.`
+            : `IDM Internal @ $${c.low.toFixed(dec)} (<50% EQ) belum tersapu — rawan disapu dulu sebelum memantul di FVG/OTE.`,
         };
       }
     } else if (effectiveDirection === 'BEARISH' && isMinorHigh) {
@@ -1215,12 +1289,12 @@ export function analyzeTimeframeSmc(
         inducement = {
           detected: true,
           swept: wasSwept,
-          price: Number(c.high.toFixed(2)),
+          price: Number(c.high.toFixed(dec)),
           type: 'BEARISH_TRAP',
           isInternalPullback: true,
           noteId: wasSwept
-            ? `IDM Internal ($${c.high.toFixed(2)}, <50% EQ) SUDAH TERSAPU — likuiditas ritel telah diambil menuju POI.`
-            : `IDM Internal @ $${c.high.toFixed(2)} (<50% EQ) belum tersapu — rawan disapu dulu sebelum turun dari FVG/OTE.`,
+            ? `IDM Internal ($${c.high.toFixed(dec)}, <50% EQ) SUDAH TERSAPU — likuiditas ritel telah diambil menuju POI.`
+            : `IDM Internal @ $${c.high.toFixed(dec)} (<50% EQ) belum tersapu — rawan disapu dulu sebelum turun dari FVG/OTE.`,
         };
       }
     }
@@ -1236,7 +1310,7 @@ export function analyzeTimeframeSmc(
   for (let i = 0; i < recent6.length; i++) {
     const c = recent6[i];
     const v = recent6Vols[i] || 0;
-    const cRange = Math.max(0.01, c.high - c.low);
+    const cRange = Math.max(scaleCfg.minRangeEps, c.high - c.low);
     const body = Math.abs(c.close - c.open);
     const bodyRatio = body / cRange;
     const lowerWick = Math.min(c.open, c.close) - c.low;
@@ -1289,20 +1363,20 @@ export function analyzeTimeframeSmc(
     reactionStatus = 'TARGET_EXTREME_OB';
     activeTargetLayer = 'LAYER_2_EXTREME_OB';
     statusBadgeId = 'POI LAPIS 2: EXTREME OB';
-    reactionEvidenceId = `Harga menembus POI Lapis 1 (FVG/OTE $${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(
-      2
+    reactionEvidenceId = `Harga menembus POI Lapis 1 (FVG/OTE $${fvgLow.toFixed(dec)}–$${fvgHigh.toFixed(
+      dec
     )}) dengan displacement — target likuiditas beralih ke Extreme OB ($${extremeObLow.toFixed(
-      2
-    )}–$${extremeObHigh.toFixed(2)}).`;
+      dec
+    )}–$${extremeObHigh.toFixed(dec)}).`;
   } else if (touchedLayer1 && rejectedAtLayer1) {
     reactionStatus = 'FVG_VALID_REVERSAL';
     activeTargetLayer = 'LAYER_1_FVG_OTE';
     statusBadgeId = 'FVG VALID SEBAGAI TITIK BALIK';
     unmitigatedFutureLiquidity = true;
     reactionEvidenceId = `Reaksi penolakan (wick rejection / penyerapan volume) terkonfirmasi di POI Lapis 1 FVG+OTE ($${fvgLow.toFixed(
-      2
-    )}–$${fvgHigh.toFixed(2)}). Extreme OB ($${extremeObLow.toFixed(2)}–$${extremeObHigh.toFixed(
-      2
+      dec
+    )}–$${fvgHigh.toFixed(dec)}). Extreme OB ($${extremeObLow.toFixed(dec)}–$${extremeObHigh.toFixed(
+      dec
     )}) disimpan sebagai unmitigated liquidity untuk masa depan.`;
   } else {
     reactionStatus = 'AWAITING_POI_TEST';
@@ -1310,25 +1384,25 @@ export function analyzeTimeframeSmc(
     statusBadgeId = inOteZone
       ? 'MENGUJI ZONA FVG/OTE (PANTAU REAKSI)'
       : 'PANTAU POI LAPIS 1 (FVG/OTE 0.57–0.70)';
-    reactionEvidenceId = `POI Lapis 1 (FVG+OTE $${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(
-      2
+    reactionEvidenceId = `POI Lapis 1 (FVG+OTE $${fvgLow.toFixed(dec)}–$${fvgHigh.toFixed(
+      dec
     )}) menjadi gerbang keputusan pertama; jika tertembus full-body, proyeksi otomatis beralih ke Extreme OB ($${extremeObLow.toFixed(
-      2
-    )}–$${extremeObHigh.toFixed(2)}).`;
+      dec
+    )}–$${extremeObHigh.toFixed(dec)}).`;
   }
 
   const poiHierarchy: PoiHierarchyAnalysis = {
     layer1DecisionalFvgOte: {
       low: fvgLow,
       high: fvgHigh,
-      midpoint: Number(((fvgLow + fvgHigh) / 2).toFixed(2)),
+      midpoint: Number(((fvgLow + fvgHigh) / 2).toFixed(dec)),
       hasFvgImbalance: fvgDetected,
       labelId: fvgDetected ? 'POI Lapis 1 (FVG + OTE 0.57–0.70)' : 'POI Lapis 1 (Decisional OTE 0.57–0.70)',
     },
     layer2ExtremeOb: {
       low: extremeObLow,
       high: extremeObHigh,
-      midpoint: Number(((extremeObLow + extremeObHigh) / 2).toFixed(2)),
+      midpoint: Number(((extremeObLow + extremeObHigh) / 2).toFixed(dec)),
       unmitigatedFutureLiquidity,
       labelId: unmitigatedFutureLiquidity
         ? 'POI Lapis 2 (Extreme OB · Unmitigated Masa Depan)'
@@ -1407,17 +1481,17 @@ export function analyzeTimeframeSmc(
     : '';
   const poiShortNote =
     reactionStatus === 'FVG_VALID_REVERSAL'
-      ? `FVG Valid ($${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(2)})`
+      ? `FVG Valid ($${fvgLow.toFixed(dec)}–$${fvgHigh.toFixed(dec)})`
       : reactionStatus === 'TARGET_EXTREME_OB'
-      ? `Incar Extreme OB ($${extremeObLow.toFixed(2)}–$${extremeObHigh.toFixed(2)})`
-      : `OTE 0.57–0.70 ($${fvgLow.toFixed(2)}–$${fvgHigh.toFixed(2)})`;
+      ? `Incar Extreme OB ($${extremeObLow.toFixed(dec)}–$${extremeObHigh.toFixed(dec)})`
+      : `OTE 0.57–0.70 ($${fvgLow.toFixed(dec)}–$${fvgHigh.toFixed(dec)})`;
 
   const summaryId = `${structureSignal}${internalBounceFiltered ? ' (Tahan Pantulan Internal)' : ''} · ${pdNote} · ${poiShortNote}${obHealthBadge ? ` · ${obHealthBadge}` : ''} · ${volNote}`;
 
   return {
     timeframe,
-    swingHigh: Number(rangeHigh.toFixed(2)),
-    swingLow: Number(rangeLow.toFixed(2)),
+    swingHigh: Number(rangeHigh.toFixed(dec)),
+    swingLow: Number(rangeLow.toFixed(dec)),
     equilibrium,
     oteLow: fvgLow,
     oteHigh: fvgHigh,
@@ -3698,22 +3772,36 @@ export interface SmcLimitOrderSetup {
   id: string;
   direction: 'BUY' | 'SELL';
   tier: 'A_PLUS' | 'B_STANDARD' | 'HIGH_RISK';
-  headerTitle: string; // e.g. "Buy Limit A+" or "Sell Limit A+"
+  headerTitle: string; // e.g. "Buy Limit A+" or "Sell Limit A+ (SNR Resistance)"
   isActiveNow: boolean;
   entryLimit: number;
+  entryZoneLow?: number;
+  entryZoneHigh?: number;
   stopLoss: number;
-  slPips: number;      // Consistently 50 pips
+  slPips: number;      // 50 pips for SMC; ATR-calibrated 35–70 pips for SNR
   slPoints: number;    // Consistently 20 point slippage buffer ($0.20)
   tp1: number;
-  tp1Pips: number;     // 50–70 pips (1:1)
-  tp2: number;         // 100 pips (1:2)
-  tpMax: number;       // Identified last Swing High / Swing Low target
+  tp1Pips: number;     // 50–70 pips (1:1) for SMC; Mid-Range Equilibrium for SNR
+  tp1RrLabel?: string; // e.g. "1:1" or "Mid-Range"
+  tp2: number;         // 100 pips (1:2) for SMC; 85% opposite range boundary for SNR
+  tp2RrLabel?: string; // e.g. "1:2" or "Range 85%"
+  tpMax: number;       // Identified last Swing High / Swing Low or opposite breakout liquidity
   tpMaxRrLabel: string; // e.g. "1:4"
+  strategyMethod?: ActiveSignalMethod;
+  sourceTf?: string;
+  touchCount?: number;
 }
 
 export interface SmcSignalEngineResult {
   tradingMode: TradingConfluenceMode;
   spotPrice: number;
+  rawFeedSpotPrice: number;
+  mt5PriceOffsetUsd: number;
+  strategyMode: SignalStrategyMode;
+  activeMethod: ActiveSignalMethod;
+  marketRegime: MarketRegimeAnalysis;
+  snrRangeMap: SnrRangeMap;
+  newsBreakoutGuard: HighImpactNewsGuardState;
   cycleCompass: SmcCycleCompass;
   buyOption: SmcDirectionalSignalPlan;
   sellOption: SmcDirectionalSignalPlan;
@@ -4252,6 +4340,10 @@ export function evaluateSmcSignalEngine(params: {
   sessionConfig?: SessionHoursWibConfig;
   manualAmdOverride?: ManualAmdOverrideMode;
   rawMacroContext?: RawMacroConfluenceContext;
+  strategyMode?: SignalStrategyMode;
+  mt5PriceOffsetUsd?: number;
+  upcomingMacroEvents?: NewsCalendarEventLite[];
+  nowMs?: number;
 }): SmcSignalEngineResult {
   const {
     tradingMode,
@@ -4261,7 +4353,12 @@ export function evaluateSmcSignalEngine(params: {
     sessionConfig = DEFAULT_SESSION_HOURS_WIB,
     manualAmdOverride = 'AUTO',
     rawMacroContext,
+    strategyMode = 'AUTO',
+    mt5PriceOffsetUsd: rawOffsetUsd = 0,
+    upcomingMacroEvents = [],
+    nowMs = Date.now(),
   } = params;
+  const mt5PriceOffsetUsd = sanitizeMt5PriceOffset(rawOffsetUsd);
 
   const master = evaluateConfluenceMaster({
     viewMode: 'FULL',
@@ -4494,12 +4591,51 @@ export function evaluateSmcSignalEngine(params: {
     priorityCode,
   });
 
-  const buildLimitGroupsForSide = (
+  // Evaluate High-Impact Macro News Breakout Guard & Market Regime Classifier (TRENDING vs RANGING)
+  const newsBreakoutGuard = evaluateHighImpactNewsGuard({
+    events: upcomingMacroEvents,
+    nowMs,
+  });
+
+  const regimePrimaryCandles =
+    tradingMode === 'SCALP'
+      ? candlesByTf['1h'] && candlesByTf['1h'].length >= 16
+        ? candlesByTf['1h']
+        : mtfCandles
+      : candlesByTf['4h'] && candlesByTf['4h'].length >= 16
+      ? candlesByTf['4h']
+      : mtfCandles;
+  const regimeSecondaryCandles =
+    tradingMode === 'SCALP' ? candlesByTf['15min'] || ltfCandles : candlesByTf['1h'] || ltfCandles;
+  const regimeTfLabel = tradingMode === 'SCALP' ? '1H/M15' : '4H/1H';
+
+  const marketRegime = classifyMarketRegime({
+    primaryCandles: regimePrimaryCandles,
+    secondaryCandles: regimeSecondaryCandles,
+    timeframeLabel: regimeTfLabel,
+    requestedStrategy: strategyMode,
+    amdPhase: master.amdState?.phase ?? null,
+    isImpulsiveMomentumWithoutChoch: tsv.isImpulsiveMomentumWithoutChoch,
+    newsBreakoutGuard,
+  });
+
+  const activeMethod: ActiveSignalMethod = marketRegime.activeMethod;
+
+  const snrRangeMap = detectSnrZones({
+    spotPrice,
+    tradingMode,
+    candlesByTf,
+    fallbackRangeLow: rangeLow,
+    fallbackRangeHigh: rangeHigh,
+  });
+
+  const buildSmcLimitGroupsForSide = (
     side: 'BUY' | 'SELL',
     plan: SmcDirectionalSignalPlan
   ): SmcLimitOrderSetup[] => {
     const isBuy = side === 'BUY';
     const span = Math.max(4.0, rangeHigh - rangeLow);
+    const isSwing = tradingMode === 'SWING';
 
     // Fixed SL Rule: 50 pips ($5.00) + 20 point ($0.20 slippage buffer) = $5.20 total distance
     const FIXED_SL_PIPS = 50;
@@ -4509,14 +4645,64 @@ export function evaluateSmcSignalEngine(params: {
     const TOTAL_SL_OFFSET_USD = BASE_RISK_USD + SLIPPAGE_BUFFER_USD; // $5.20
     const TP2_OFFSET_USD = 10.0;      // Strictly 1:2 (100 pips = $10.00)
 
+    // ATR-Scaled Dynamic Structural Distance Horizons (replaces rigid $11.8–$18.5 / $6.2–$9.8 windows)
+    // Allows capturing nearby valid M15/1H OBs (25–65 pips) during calm sessions and scaling smoothly in volatile NY sessions.
+    const refAtrBars = isSwing
+      ? candlesByTf['4h'] || candlesByTf['1h'] || mtfCandles
+      : candlesByTf['15min'] || candlesByTf['1h'] || mtfCandles;
+    const rawRefAtr = computeAtr14(refAtrBars);
+    const baseAtr = isSwing
+      ? clamp(rawRefAtr, 4.5, 24.0)
+      : clamp(rawRefAtr, 1.8, 12.0);
+
+    const hrMinDist = isSwing
+      ? clamp(baseAtr * 0.55, 4.2, 8.8)
+      : clamp(baseAtr * 0.85, 2.2, 6.2);
+    const hrMaxDist = isSwing
+      ? clamp(baseAtr * 1.15, 8.8, 14.5)
+      : clamp(baseAtr * 1.85, 5.2, 10.5);
+    const hrIdealDist = isSwing
+      ? clamp(baseAtr * 0.82, 6.2, 11.2)
+      : clamp(baseAtr * 1.28, 3.5, 7.8);
+
+    const aPlusMinDist = isSwing
+      ? clamp(baseAtr * 1.05, 8.2, 15.0)
+      : clamp(baseAtr * 1.60, 4.5, 11.2);
+    const aPlusMaxDist = isSwing
+      ? clamp(baseAtr * 2.05, 16.0, 24.5)
+      : clamp(baseAtr * 3.30, 10.2, 19.5);
+    const aPlusIdealDist = isSwing
+      ? clamp(baseAtr * 1.48, 11.8, 19.0)
+      : clamp(baseAtr * 2.30, 7.0, 14.0);
+
+    const bMinDist = isSwing
+      ? clamp(baseAtr * 1.95, 15.5, 24.0)
+      : clamp(baseAtr * 3.10, 9.2, 19.0);
+    const bMaxDist = isSwing
+      ? clamp(baseAtr * 3.30, 25.5, 38.0)
+      : clamp(baseAtr * 5.50, 17.5, 31.5);
+    const bIdealDist = isSwing
+      ? clamp(baseAtr * 2.50, 20.0, 30.0)
+      : clamp(baseAtr * 4.10, 13.0, 23.5);
+
+    const candidateMinDist = Math.max(1.8, hrMinDist - 0.5);
+    const candidateMaxDist = Math.max(36.0, bMaxDist + 6.0);
+
     // Gather all timeframe candle arrays (including 4h & 1day when available for big-picture mapping)
-    const tfSources: Array<{ tf: string; weight: number; candles: ConfluenceCandle[] }> = [
-      { tf: '4h', weight: 28, candles: candlesByTf['4h'] || [] },
-      { tf: '1h', weight: 26, candles: candlesByTf['1h'] || [] },
-      { tf: '15min', weight: 20, candles: candlesByTf['15min'] || [] },
-      { tf: '1day', weight: 22, candles: candlesByTf['1day'] || [] },
-      { tf: '5min', weight: 12, candles: candlesByTf['5min'] || [] },
-    ];
+    const tfSources: Array<{ tf: string; label: string; weight: number; candles: ConfluenceCandle[] }> = isSwing
+      ? [
+          { tf: '4h', label: '4H', weight: 30, candles: candlesByTf['4h'] || [] },
+          { tf: '1day', label: 'D1', weight: 26, candles: candlesByTf['1day'] || [] },
+          { tf: '1h', label: '1H', weight: 24, candles: candlesByTf['1h'] || [] },
+          { tf: '15min', label: 'M15', weight: 14, candles: candlesByTf['15min'] || [] },
+        ]
+      : [
+          { tf: '1h', label: '1H', weight: 28, candles: candlesByTf['1h'] || [] },
+          { tf: '15min', label: 'M15', weight: 26, candles: candlesByTf['15min'] || [] },
+          { tf: '4h', label: '4H', weight: 24, candles: candlesByTf['4h'] || [] },
+          { tf: '5min', label: 'M5', weight: 14, candles: candlesByTf['5min'] || [] },
+          { tf: '1day', label: 'D1', weight: 16, candles: candlesByTf['1day'] || [] },
+        ];
 
     // Collect all fractal Swing Highs & Swing Lows across all loaded timeframes for TP max & structural mapping
     const fractalHighs: number[] = [
@@ -4536,6 +4722,8 @@ export function evaluateSmcSignalEngine(params: {
 
     interface MultiTfObCandidate {
       entryPrice: number;
+      zoneLow: number;
+      zoneHigh: number;
       distanceUsd: number; // Positive distance away from spotPrice in the limit direction
       score: number;
       isHealthy: boolean;
@@ -4552,7 +4740,7 @@ export function evaluateSmcSignalEngine(params: {
       fractalHighs.push(Math.max(...bars.map((b) => b.high)));
       fractalLows.push(Math.min(...bars.map((b) => b.low)));
 
-      // Extract 2-bar fractal swing highs and swing lows across full 150-bar history
+      // Extract 2-bar fractal swing highs and swing lows across full candle history
       for (let i = 2; i < bars.length - 2; i++) {
         const h = bars[i].high;
         const l = bars[i].low;
@@ -4574,7 +4762,10 @@ export function evaluateSmcSignalEngine(params: {
         }
       }
 
-      // Scan full candle history for unmitigated Bullish (for BUY) or Bearish (for SELL) Order Blocks
+      // Scan full candle history for unmitigated Bullish (BUY) or Bearish (SELL) Order Blocks
+      // PROXIMAL EDGE PLACEMENT:
+      // Instead of a deep 50% midpoint (which frequently misses MT5 fills by 10–30 pips),
+      // place Entry Limit near the proximal lip (22% into the OB+FVG zone) + spread/front-run buffer.
       for (let i = 1; i <= bars.length - 3; i++) {
         const cOb = bars[i];
         const cImp = bars[i + 1];
@@ -4593,13 +4784,21 @@ export function evaluateSmcSignalEngine(params: {
           const laterBars = bars.slice(i + 3, Math.max(i + 3, bars.length - 1));
           const isUnmitigated = laterBars.every((b) => b.low >= cOb.low);
 
-          const obLow = cOb.low;
-          const fvgHigh = Math.max(cOb.high, cFvg.low);
-          const entryPrice = Number(((obLow + fvgHigh) / 2).toFixed(1));
+          const zoneLow = cOb.low;
+          const zoneHigh = Math.max(cOb.high, cFvg.low);
+          const zoneHeight = Math.max(0.4, zoneHigh - zoneLow);
+          const proximalInset = clamp(zoneHeight * 0.22, 0.2, 1.4);
+          const buySpreadFrontRun = 0.3; // 3 pips covers XAU/USD Ask spread & front-run
+          const rawProximal = clamp(
+            zoneHigh - proximalInset + buySpreadFrontRun,
+            zoneLow + Math.min(0.3, zoneHeight * 0.25),
+            zoneHigh + 0.3
+          );
+          const entryPrice = roundPrice1(rawProximal);
 
           // Buy Limit must sit strictly below real-time spotPrice
           const distanceUsd = spotPrice - entryPrice;
-          if (distanceUsd < 4.5 || distanceUsd > 40.0) continue;
+          if (distanceUsd < candidateMinDist || distanceUsd > candidateMaxDist) continue;
 
           const isHealthy = hasFvgAfter && notSweptByImpulsive && isImpulsive && isUnmitigated;
           let score = src.weight;
@@ -4611,10 +4810,12 @@ export function evaluateSmcSignalEngine(params: {
 
           obCandidates.push({
             entryPrice,
+            zoneLow: roundPrice1(zoneLow),
+            zoneHigh: roundPrice1(zoneHigh),
             distanceUsd,
             score,
             isHealthy,
-            tf: src.tf,
+            tf: src.label,
           });
         } else {
           const isBearishImpulse = cImp.close < cImp.open && cImp.close < cOb.low;
@@ -4626,13 +4827,21 @@ export function evaluateSmcSignalEngine(params: {
           const laterBars = bars.slice(i + 3, Math.max(i + 3, bars.length - 1));
           const isUnmitigated = laterBars.every((b) => b.high <= cOb.high);
 
-          const obHigh = cOb.high;
-          const fvgLow = Math.min(cOb.low, cFvg.high);
-          const entryPrice = Number(((obHigh + fvgLow) / 2).toFixed(1));
+          const zoneHigh = cOb.high;
+          const zoneLow = Math.min(cOb.low, cFvg.high);
+          const zoneHeight = Math.max(0.4, zoneHigh - zoneLow);
+          const proximalInset = clamp(zoneHeight * 0.22, 0.2, 1.4);
+          const sellFrontRun = 0.2; // 2 pips institutional front-run buffer
+          const rawProximal = clamp(
+            zoneLow + proximalInset - sellFrontRun,
+            zoneLow - 0.3,
+            zoneHigh - Math.min(0.3, zoneHeight * 0.25)
+          );
+          const entryPrice = roundPrice1(rawProximal);
 
           // Sell Limit must sit strictly above real-time spotPrice
           const distanceUsd = entryPrice - spotPrice;
-          if (distanceUsd < 4.5 || distanceUsd > 40.0) continue;
+          if (distanceUsd < candidateMinDist || distanceUsd > candidateMaxDist) continue;
 
           const isHealthy = hasFvgAfter && notSweptByImpulsive && isImpulsive && isUnmitigated;
           let score = src.weight;
@@ -4644,10 +4853,12 @@ export function evaluateSmcSignalEngine(params: {
 
           obCandidates.push({
             entryPrice,
+            zoneLow: roundPrice1(zoneLow),
+            zoneHigh: roundPrice1(zoneHigh),
             distanceUsd,
             score,
             isHealthy,
-            tf: src.tf,
+            tf: src.label,
           });
         }
       }
@@ -4656,12 +4867,18 @@ export function evaluateSmcSignalEngine(params: {
     const allStructuralHighs = fractalHighs.filter((v) => Number.isFinite(v) && v > 0);
     const allStructuralLows = fractalLows.filter((v) => Number.isFinite(v) && v > 0);
 
-    // Helper to pick the highest-ranked OB candidate inside a structural distance window (in USD from spotPrice)
+    interface PickedSmcCandidate {
+      entryPrice: number;
+      zoneLow: number;
+      zoneHigh: number;
+      sourceTf: string;
+    }
+
     const pickBestCandidateInWindow = (
       minDistUsd: number,
       maxDistUsd: number,
       idealDistUsd: number
-    ): number | null => {
+    ): PickedSmcCandidate | null => {
       const inWindow = obCandidates.filter(
         (c) => c.distanceUsd >= minDistUsd && c.distanceUsd <= maxDistUsd
       );
@@ -4671,82 +4888,93 @@ export function evaluateSmcSignalEngine(params: {
           const proximityPenaltyB = Math.abs(b.distanceUsd - idealDistUsd) * 1.5;
           return b.score - proximityPenaltyB - (a.score - proximityPenaltyA);
         });
-        return inWindow[0].entryPrice;
+        const best = inWindow[0];
+        return {
+          entryPrice: best.entryPrice,
+          zoneLow: best.zoneLow,
+          zoneHigh: best.zoneHigh,
+          sourceTf: best.tf,
+        };
       }
 
       // Secondary check: look for fractal Swing Lows (for BUY) or Swing Highs (for SELL) in that window
       const swingPool = isBuy ? allStructuralLows : allStructuralHighs;
       const validSwings = swingPool
         .map((price) => ({
-          price: Number(price.toFixed(1)),
+          price: roundPrice1(price + (isBuy ? 0.3 : -0.2)),
+          raw: roundPrice1(price),
           dist: isBuy ? spotPrice - price : price - spotPrice,
         }))
         .filter((s) => s.dist >= minDistUsd && s.dist <= maxDistUsd)
         .sort((a, b) => Math.abs(a.dist - idealDistUsd) - Math.abs(b.dist - idealDistUsd));
 
       if (validSwings.length > 0) {
-        return validSwings[0].price;
+        const s = validSwings[0];
+        return {
+          entryPrice: s.price,
+          zoneLow: roundPrice1(Math.min(s.raw, s.price - 0.8)),
+          zoneHigh: roundPrice1(Math.max(s.raw, s.price + 0.8)),
+          sourceTf: mtfLabel,
+        };
       }
       return null;
     };
 
-    // Helper to build a single group card given an Entry Limit price
     const createGroupCard = (
       id: string,
       tier: SmcLimitOrderSetup['tier'],
       headerTitle: string,
       isActiveNow: boolean,
-      rawEntry: number
+      rawEntry: number,
+      zoneLow: number,
+      zoneHigh: number,
+      sourceTf: string
     ): SmcLimitOrderSetup => {
-      const entryLimit = Number(rawEntry.toFixed(1));
+      const entryLimit = roundPrice1(rawEntry);
 
       // SL: Consistently 50 pips ($5.00) + 20 point ($0.20) = $5.20 from Entry Limit
       const stopLoss = isBuy
-        ? Number((entryLimit - TOTAL_SL_OFFSET_USD).toFixed(1))
-        : Number((entryLimit + TOTAL_SL_OFFSET_USD).toFixed(1));
+        ? roundPrice1(entryLimit - TOTAL_SL_OFFSET_USD)
+        : roundPrice1(entryLimit + TOTAL_SL_OFFSET_USD);
 
-      // TP 1 (1:1): At least 50 pips ($5.00), or 50–70 pips ($5.00–$7.00) if Equilibrium / internal structure sits in that pocket
+      // TP 1 (1:1): At least 50 pips ($5.00), or 50–70 pips ($5.00–$7.00) if Equilibrium sits in that pocket
       const distToEq = isBuy ? equilibriumPrice - entryLimit : entryLimit - equilibriumPrice;
       const tp1OffsetUsd =
         distToEq >= 5.0 && distToEq <= 7.5
-          ? Number(distToEq.toFixed(1))
+          ? roundPrice1(distToEq)
           : span >= 14.0
-          ? 7.0 // 70 pips (1:1 above 50 pips, matching 3770.7 -> 3763.7 example)
-          : 5.0; // 50 pips (1:1)
+          ? 7.0
+          : 5.0;
       const tp1Pips = Math.round(tp1OffsetUsd * 10);
       const tp1 = isBuy
-        ? Number((entryLimit + tp1OffsetUsd).toFixed(1))
-        : Number((entryLimit - tp1OffsetUsd).toFixed(1));
+        ? roundPrice1(entryLimit + tp1OffsetUsd)
+        : roundPrice1(entryLimit - tp1OffsetUsd);
 
       // TP 2 (1:2): Strictly 1:2 (100 pips = $10.00)
       const tp2 = isBuy
-        ? Number((entryLimit + TP2_OFFSET_USD).toFixed(1))
-        : Number((entryLimit - TP2_OFFSET_USD).toFixed(1));
+        ? roundPrice1(entryLimit + TP2_OFFSET_USD)
+        : roundPrice1(entryLimit - TP2_OFFSET_USD);
 
-      // TP max: Identify last structural Swing High (for BUY) or Swing Low (for SELL) beyond TP 2 (min 1:3 / $15.0, capped at realistic HTF target)
+      // TP max: Structural Swing High (BUY) or Swing Low (SELL) beyond TP 2 (min 1:3 / $15.0, capped at 1:7)
       let tpMax: number;
       if (isBuy) {
-        const minTpMax = entryLimit + 15.0; // At least 1:3 (150 pips)
-        const maxTpMax = entryLimit + 35.0; // Realistic cap (1:7)
+        const minTpMax = entryLimit + 15.0;
+        const maxTpMax = entryLimit + 35.0;
         const validHighs = allStructuralHighs
           .filter((h) => h >= minTpMax && h <= maxTpMax)
           .sort((a, b) => a - b);
         const targetHigh =
-          validHighs.length > 0
-            ? validHighs[validHighs.length - 1]
-            : entryLimit + 20.0; // Default 1:4 (200 pips)
-        tpMax = Number(targetHigh.toFixed(1));
+          validHighs.length > 0 ? validHighs[validHighs.length - 1] : entryLimit + 20.0;
+        tpMax = roundPrice1(targetHigh);
       } else {
-        const maxTpMaxPrice = entryLimit - 15.0; // At least 1:3 (150 pips below entry)
-        const minTpMaxPrice = entryLimit - 35.0; // Realistic cap (1:7)
+        const maxTpMaxPrice = entryLimit - 15.0;
+        const minTpMaxPrice = entryLimit - 35.0;
         const validLows = allStructuralLows
           .filter((l) => l <= maxTpMaxPrice && l >= minTpMaxPrice)
           .sort((a, b) => b - a);
         const targetLow =
-          validLows.length > 0
-            ? validLows[validLows.length - 1]
-            : entryLimit - 20.0; // Default 1:4 (200 pips)
-        tpMax = Number(targetLow.toFixed(1));
+          validLows.length > 0 ? validLows[validLows.length - 1] : entryLimit - 20.0;
+        tpMax = roundPrice1(targetLow);
       }
 
       const rawRr = Math.max(3, Math.round((Math.abs(tpMax - entryLimit) / BASE_RISK_USD) * 2) / 2);
@@ -4759,81 +4987,78 @@ export function evaluateSmcSignalEngine(params: {
         headerTitle,
         isActiveNow,
         entryLimit,
+        entryZoneLow: roundPrice1(Math.min(zoneLow, entryLimit)),
+        entryZoneHigh: roundPrice1(Math.max(zoneHigh, entryLimit)),
         stopLoss,
         slPips: FIXED_SL_PIPS,
         slPoints: FIXED_SL_POINTS,
         tp1,
         tp1Pips,
+        tp1RrLabel: '1:1',
         tp2,
+        tp2RrLabel: '1:2',
         tpMax,
         tpMaxRrLabel,
+        strategyMethod: 'SMC',
+        sourceTf,
       };
     };
 
-    // Structural distance horizons from real-time spotPrice (10 pips = $1.00 on XAU/USD):
-    // - SCALP mode maps big-picture 1H/4H/M15 structure:
-    //   * High Risk (Internal OB before IDM sweep): 65–95 pips ($6.5–$9.5) from spot
-    //   * Setup A+ (Primary Healthy OB + FVG):      120–185 pips ($12.0–$18.5) from spot
-    //   * Setup B (Extreme Swing Origin OB):        190–275 pips ($19.0–$27.5) from spot
-    // - SWING (Intraday D1/4H/1H) mode maps even wider structural horizons.
-    const isSwing = tradingMode === 'SWING';
-
-    const aPlusMinDist = isSwing ? 14.5 : 11.8; // 118–145 pips
-    const aPlusMaxDist = isSwing ? 22.0 : 18.5; // 185–220 pips
-    const aPlusIdealDist = isSwing ? 17.5 : 14.2; // ~142 pips ($14.2) default structural anchor
-
-    const bMinDist = isSwing ? 22.5 : 19.0; // 190–225 pips
-    const bMaxDist = isSwing ? 33.0 : 28.0; // 280–330 pips
-    const bIdealDist = isSwing ? 26.5 : 22.0; // ~220 pips ($22.0) default extreme OB anchor
-
-    const hrMinDist = isSwing ? 8.0 : 6.2; // 62–80 pips
-    const hrMaxDist = isSwing ? 12.5 : 9.8; // 98–125 pips
-    const hrIdealDist = isSwing ? 9.8 : 7.6; // ~76 pips ($7.6) default internal OB anchor
-
-    // 1. Setup A+ Entry (120–185 pips from real-time spotPrice in SCALP)
+    // 1. Setup A+ Entry (ATR-scaled primary Healthy OB + FVG proximal lip)
     const matchedAPlus = pickBestCandidateInWindow(aPlusMinDist, aPlusMaxDist, aPlusIdealDist);
     const fallbackAPlus = isBuy
-      ? Number((spotPrice - aPlusIdealDist).toFixed(1))
-      : Number((spotPrice + aPlusIdealDist).toFixed(1));
-    const entryAPlus = matchedAPlus !== null ? matchedAPlus : fallbackAPlus;
+      ? roundPrice1(spotPrice - aPlusIdealDist)
+      : roundPrice1(spotPrice + aPlusIdealDist);
+    const entryAPlus = matchedAPlus ? matchedAPlus.entryPrice : fallbackAPlus;
+    const zoneAPlusLow = matchedAPlus ? matchedAPlus.zoneLow : roundPrice1(entryAPlus - 1.2);
+    const zoneAPlusHigh = matchedAPlus ? matchedAPlus.zoneHigh : roundPrice1(entryAPlus + 1.2);
+    const tfAPlus = matchedAPlus ? matchedAPlus.sourceTf : mtfLabel;
 
-    // 2. Setup B (Extreme OB: 190–275 pips from real-time spotPrice, at least 65 pips / $6.5 beyond Setup A+)
+    // 2. Setup B (Extreme Origin OB beyond Setup A+)
     const matchedB = pickBestCandidateInWindow(bMinDist, bMaxDist, bIdealDist);
-    const minSeparationB = isSwing ? 8.0 : 6.8;
-    const rawEntryB =
-      matchedB !== null
-        ? matchedB
-        : isBuy
-        ? spotPrice - bIdealDist
-        : spotPrice + bIdealDist;
+    const minSeparationB = isSwing
+      ? clamp(baseAtr * 0.75, 4.5, 8.5)
+      : clamp(baseAtr * 1.15, 3.0, 6.8);
+    const rawEntryB = matchedB
+      ? matchedB.entryPrice
+      : isBuy
+      ? spotPrice - bIdealDist
+      : spotPrice + bIdealDist;
     const entryB = isBuy
-      ? Number(Math.min(rawEntryB, entryAPlus - minSeparationB).toFixed(1))
-      : Number(Math.max(rawEntryB, entryAPlus + minSeparationB).toFixed(1));
+      ? roundPrice1(Math.min(rawEntryB, entryAPlus - minSeparationB))
+      : roundPrice1(Math.max(rawEntryB, entryAPlus + minSeparationB));
+    const zoneBLow = matchedB ? matchedB.zoneLow : roundPrice1(entryB - 1.4);
+    const zoneBHigh = matchedB ? matchedB.zoneHigh : roundPrice1(entryB + 1.4);
+    const tfB = matchedB ? matchedB.sourceTf : htfLabel;
 
-    // 3. Setup High Risk (First Internal OB: 62–98 pips from spotPrice, at least 55 pips / $5.5 closer than Setup A+)
+    // 3. Setup High Risk (Nearest Internal OB closer than Setup A+)
     const matchedHr = pickBestCandidateInWindow(hrMinDist, hrMaxDist, hrIdealDist);
-    const minSeparationHr = isSwing ? 6.5 : 5.5;
-    const rawEntryHr =
-      matchedHr !== null
-        ? matchedHr
-        : isBuy
-        ? spotPrice - hrIdealDist
-        : spotPrice + hrIdealDist;
+    const minSeparationHr = isSwing
+      ? clamp(baseAtr * 0.55, 3.2, 6.5)
+      : clamp(baseAtr * 0.85, 2.2, 5.2);
+    const rawEntryHr = matchedHr
+      ? matchedHr.entryPrice
+      : isBuy
+      ? spotPrice - hrIdealDist
+      : spotPrice + hrIdealDist;
     const entryHr = isBuy
-      ? Number(
+      ? roundPrice1(
           clamp(
             rawEntryHr,
-            entryAPlus + minSeparationHr,
+            Math.min(entryAPlus + minSeparationHr, spotPrice - hrMinDist),
             spotPrice - hrMinDist
-          ).toFixed(1)
+          )
         )
-      : Number(
+      : roundPrice1(
           clamp(
             rawEntryHr,
             spotPrice + hrMinDist,
-            entryAPlus - minSeparationHr
-          ).toFixed(1)
+            Math.max(entryAPlus - minSeparationHr, spotPrice + hrMinDist)
+          )
         );
+    const zoneHrLow = matchedHr ? matchedHr.zoneLow : roundPrice1(entryHr - 1.0);
+    const zoneHrHigh = matchedHr ? matchedHr.zoneHigh : roundPrice1(entryHr + 1.0);
+    const tfHr = matchedHr ? matchedHr.sourceTf : ltfLabel;
 
     const prefix = isBuy ? 'Buy Limit' : 'Sell Limit';
 
@@ -4841,38 +5066,174 @@ export function evaluateSmcSignalEngine(params: {
       createGroupCard(
         `${side.toLowerCase()}-a-plus`,
         'A_PLUS',
-        `${prefix} A+`,
+        `${prefix} A+ (OB+FVG)`,
         plan.grade === 'SETUP_A_PLUS',
-        entryAPlus
+        entryAPlus,
+        zoneAPlusLow,
+        zoneAPlusHigh,
+        tfAPlus
       ),
       createGroupCard(
         `${side.toLowerCase()}-b-standard`,
         'B_STANDARD',
         `${prefix} B (Extreme OB)`,
         plan.grade === 'WAIT_CONFIRMATION',
-        entryB
+        entryB,
+        zoneBLow,
+        zoneBHigh,
+        tfB
       ),
       createGroupCard(
         `${side.toLowerCase()}-high-risk`,
         'HIGH_RISK',
         `${prefix} High Risk`,
         plan.grade === 'HIGH_RISK',
-        entryHr
+        entryHr,
+        zoneHrLow,
+        zoneHrHigh,
+        tfHr
       ),
     ];
   };
 
-  const buyLimitGroups = buildLimitGroupsForSide('BUY', buyOption);
-  const sellLimitGroups = buildLimitGroupsForSide('SELL', sellOption);
+  // In Ranging SNR mode when Cycle is NEUTRAL, prioritize BUY near Support (lower half) or SELL near Resistance (upper half)
+  if (activeMethod === 'SNR' && dominantCycleBias === 'NEUTRAL') {
+    const posInSnr =
+      snrRangeMap.rangeSpanUsd > 0
+        ? clamp(((spotPrice - snrRangeMap.rangeLow) / snrRangeMap.rangeSpanUsd) * 100, 0, 100)
+        : positionPct;
+    const preferBuySnr = posInSnr <= 50;
+    cycleCompass.recommendedSide = preferBuySnr ? 'BUY' : 'SELL';
+    cycleCompass.priorityCode = preferBuySnr ? 'PRIORITIZE_BUY' : 'PRIORITIZE_SELL';
+  }
+
+  const rawBuyLimitGroups: SmcLimitOrderSetup[] =
+    activeMethod === 'SNR'
+      ? buildSnrLimitGroupsForSide({
+          side: 'BUY',
+          spotPrice,
+          tradingMode,
+          snrMap: snrRangeMap,
+          isNewsPaused: newsBreakoutGuard.shouldPauseSnr,
+          isRecommendedSide: cycleCompass.recommendedSide === 'BUY',
+        })
+      : buildSmcLimitGroupsForSide('BUY', buyOption);
+
+  const rawSellLimitGroups: SmcLimitOrderSetup[] =
+    activeMethod === 'SNR'
+      ? buildSnrLimitGroupsForSide({
+          side: 'SELL',
+          spotPrice,
+          tradingMode,
+          snrMap: snrRangeMap,
+          isNewsPaused: newsBreakoutGuard.shouldPauseSnr,
+          isRecommendedSide: cycleCompass.recommendedSide === 'SELL',
+        })
+      : buildSmcLimitGroupsForSide('SELL', sellOption);
+
+  // Apply linear MT5 Broker Price Offset Calibration (+mt5PriceOffsetUsd) to displayed price levels
+  // while keeping distances, pips, R:R, and candle math 100% invariant.
+  const shift1 = (v: number): number => roundPrice1(v + mt5PriceOffsetUsd);
+  const shift2 = (v: number): number => roundPrice2(v + mt5PriceOffsetUsd);
+
+  const shiftSetupList = (list: SmcLimitOrderSetup[]): SmcLimitOrderSetup[] => {
+    if (mt5PriceOffsetUsd === 0) return list;
+    return list.map((item) => ({
+      ...item,
+      entryLimit: shift1(item.entryLimit),
+      entryZoneLow: typeof item.entryZoneLow === 'number' ? shift1(item.entryZoneLow) : undefined,
+      entryZoneHigh: typeof item.entryZoneHigh === 'number' ? shift1(item.entryZoneHigh) : undefined,
+      stopLoss: shift1(item.stopLoss),
+      tp1: shift1(item.tp1),
+      tp2: shift1(item.tp2),
+      tpMax: shift1(item.tpMax),
+    }));
+  };
+
+  const shiftPlan = (plan: SmcDirectionalSignalPlan): SmcDirectionalSignalPlan => {
+    if (mt5PriceOffsetUsd === 0) return plan;
+    return {
+      ...plan,
+      executionPlan: {
+        ...plan.executionPlan,
+        entryZoneLow: shift2(plan.executionPlan.entryZoneLow),
+        entryZoneHigh: shift2(plan.executionPlan.entryZoneHigh),
+        backupExtremeLow: shift2(plan.executionPlan.backupExtremeLow),
+        backupExtremeHigh: shift2(plan.executionPlan.backupExtremeHigh),
+        stopLossPrice: shift2(plan.executionPlan.stopLossPrice),
+        takeProfit1Eq: shift2(plan.executionPlan.takeProfit1Eq),
+        takeProfit2Liquidity: shift2(plan.executionPlan.takeProfit2Liquidity),
+      },
+    };
+  };
+
+  const shiftSnrCluster = (z: SnrZoneCluster | null): SnrZoneCluster | null => {
+    if (!z || mt5PriceOffsetUsd === 0) return z;
+    return {
+      ...z,
+      zoneLow: shift2(z.zoneLow),
+      zoneHigh: shift2(z.zoneHigh),
+      centerPrice: shift2(z.centerPrice),
+      proximalEdge: shift2(z.proximalEdge),
+      distalEdge: shift2(z.distalEdge),
+    };
+  };
+
+  const calibratedSpotPrice = mt5PriceOffsetUsd === 0 ? spotPrice : shift2(spotPrice);
+  const calibratedCompass: SmcCycleCompass =
+    mt5PriceOffsetUsd === 0
+      ? cycleCompass
+      : {
+          ...cycleCompass,
+          rangeLow: shift2(cycleCompass.rangeLow),
+          rangeHigh: shift2(cycleCompass.rangeHigh),
+          equilibriumPrice: shift2(cycleCompass.equilibriumPrice),
+          twoStageValidation: {
+            ...cycleCompass.twoStageValidation,
+            referenceLhPrice: shift2(cycleCompass.twoStageValidation.referenceLhPrice),
+            referenceHlPrice: shift2(cycleCompass.twoStageValidation.referenceHlPrice),
+            narrowPullbackHighToBreak:
+              cycleCompass.twoStageValidation.narrowPullbackHighToBreak > 0
+                ? shift2(cycleCompass.twoStageValidation.narrowPullbackHighToBreak)
+                : 0,
+            narrowPullbackLowToBreak:
+              cycleCompass.twoStageValidation.narrowPullbackLowToBreak > 0
+                ? shift2(cycleCompass.twoStageValidation.narrowPullbackLowToBreak)
+                : 0,
+          },
+        };
+
+  const calibratedSnrMap: SnrRangeMap =
+    mt5PriceOffsetUsd === 0
+      ? snrRangeMap
+      : {
+          ...snrRangeMap,
+          majorSupport: shiftSnrCluster(snrRangeMap.majorSupport),
+          secondarySupport: shiftSnrCluster(snrRangeMap.secondarySupport),
+          majorResistance: shiftSnrCluster(snrRangeMap.majorResistance),
+          secondaryResistance: shiftSnrCluster(snrRangeMap.secondaryResistance),
+          rangeLow: shift2(snrRangeMap.rangeLow),
+          rangeHigh: shift2(snrRangeMap.rangeHigh),
+          midRange: shift2(snrRangeMap.midRange),
+          supportZones: snrRangeMap.supportZones.map((z) => shiftSnrCluster(z)!),
+          resistanceZones: snrRangeMap.resistanceZones.map((z) => shiftSnrCluster(z)!),
+        };
 
   return {
     tradingMode,
-    spotPrice,
-    cycleCompass,
-    buyOption,
-    sellOption,
-    buyLimitGroups,
-    sellLimitGroups,
+    spotPrice: calibratedSpotPrice,
+    rawFeedSpotPrice: spotPrice,
+    mt5PriceOffsetUsd,
+    strategyMode,
+    activeMethod,
+    marketRegime,
+    snrRangeMap: calibratedSnrMap,
+    newsBreakoutGuard,
+    cycleCompass: calibratedCompass,
+    buyOption: shiftPlan(buyOption),
+    sellOption: shiftPlan(sellOption),
+    buyLimitGroups: shiftSetupList(rawBuyLimitGroups),
+    sellLimitGroups: shiftSetupList(rawSellLimitGroups),
   };
 }
 

@@ -35,15 +35,13 @@ jobs:
           set -euo pipefail
           CLEAN_TOKEN="$(printf '%s' "${SUPABASE_ACCESS_TOKEN:-}" | tr -d '[:space:]')"
           if [ -z "$CLEAN_TOKEN" ]; then
-            echo "::notice::SUPABASE_ACCESS_TOKEN belum diatur di GitHub Secrets. Lewati deploy otomatis Edge Function."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::SUPABASE_ACCESS_TOKEN belum diatur di GitHub Repository Secrets! Tambahkan Personal Access Token Supabase ('sbp_...') di Settings -> Secrets and variables -> Actions agar Edge Function tradevault-api ter-deploy."
+            exit 1
           fi
 
           if [[ ! "$CLEAN_TOKEN" =~ ^sbp_ ]]; then
-            echo "::warning::SUPABASE_ACCESS_TOKEN di GitHub Secrets bukan Personal Access Token Supabase (harus diawali 'sbp_...'). Jangan isi dengan anon key / service_role key. Buat token di https://supabase.com/dashboard/account/tokens lalu perbarui GitHub Secret SUPABASE_ACCESS_TOKEN."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::SUPABASE_ACCESS_TOKEN di GitHub Secrets bukan Personal Access Token Supabase (harus diawali 'sbp_...'). Jangan isi dengan anon key / service_role key. Buat token di https://supabase.com/dashboard/account/tokens lalu perbarui GitHub Secret SUPABASE_ACCESS_TOKEN."
+            exit 1
           fi
 
           PROJECT_REF="${SUPABASE_PROJECT_REF:-}"
@@ -56,9 +54,8 @@ jobs:
 
           HTTP_STATUS="$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $CLEAN_TOKEN" "https://api.supabase.com/v1/projects")"
           if [ "$HTTP_STATUS" != "200" ]; then
-            echo "::warning::SUPABASE_ACCESS_TOKEN tidak valid atau sudah kedaluwarsa (HTTP $HTTP_STATUS dari api.supabase.com). Buat Personal Access Token baru ('sbp_...') di https://supabase.com/dashboard/account/tokens lalu simpan ke GitHub Secret SUPABASE_ACCESS_TOKEN."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::SUPABASE_ACCESS_TOKEN tidak valid atau sudah kedaluwarsa (HTTP $HTTP_STATUS dari api.supabase.com). Buat Personal Access Token baru ('sbp_...') di https://supabase.com/dashboard/account/tokens lalu simpan ke GitHub Secret SUPABASE_ACCESS_TOKEN."
+            exit 1
           fi
 
           echo "ready=true" >> "$GITHUB_OUTPUT"
@@ -79,3 +76,10 @@ jobs:
             --project-ref "${{ steps.preflight.outputs.project_ref }}" \
             --no-verify-jwt \
             --yes
+
+      - name: Verify deployed Edge Function health
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          sleep 2
+          HEALTH_JSON="$(curl -fsS "https://${{ steps.preflight.outputs.project_ref }}.supabase.co/functions/v1/tradevault-api/api/health")"
+          echo "Deployed health response: $HEALTH_JSON"

@@ -3,6 +3,7 @@ import { AppSettings } from '../../types/settings';
 import { Trade } from '../../types/trade';
 import {
   calculatePerformance,
+  computeCurrentTradingDrawdown,
   extractTradeLocalDateKey,
   formatLocalDateKey,
   computeTradeNetProfit,
@@ -51,23 +52,12 @@ export const RiskSnapshot: React.FC<RiskSnapshotProps> = ({
     return calculatePerformance(closedTrades, settings);
   }, [closedTrades, settings]);
 
-  const peakEquity = useMemo(() => {
-    const startBal = settings.startingBalance > 0 ? settings.startingBalance : 10000;
-    if (equityCurve.length === 0) return startBal;
-    return Math.max(startBal, ...equityCurve.map((p) => p.equity));
-  }, [equityCurve, settings.startingBalance]);
+  // Pure trading drawdown from equityCurve (excludes external withdrawals & deposits)
+  const { currentDrawdownAmount, currentDrawdownPercent } = useMemo(() => {
+    return computeCurrentTradingDrawdown(equityCurve);
+  }, [equityCurve]);
 
-  const effectiveEquity = currentEquity > 0 ? currentEquity : settings.startingBalance;
-
-  const currentDrawdownAmount = useMemo(() => {
-    if (effectiveEquity >= peakEquity) return 0;
-    return Number((peakEquity - effectiveEquity).toFixed(2));
-  }, [effectiveEquity, peakEquity]);
-
-  const currentDrawdownPercent = useMemo(() => {
-    if (peakEquity <= 0 || currentDrawdownAmount <= 0) return 0;
-    return Number(((currentDrawdownAmount / peakEquity) * 100).toFixed(2));
-  }, [currentDrawdownAmount, peakEquity]);
+  const activeCapitalBasis = currentEquity > 0 ? currentEquity : settings.startingBalance;
 
   const maxDrawdownLimit = settings.maxDrawdownLimitPercent || 10.0;
   const drawdownProgress = Math.min(100, Math.max(0, (currentDrawdownPercent / maxDrawdownLimit) * 100));
@@ -91,7 +81,7 @@ export const RiskSnapshot: React.FC<RiskSnapshotProps> = ({
       };
     }
     if (settings.maxDailyLossPercent && settings.maxDailyLossPercent > 0) {
-      const amt = (settings.startingBalance * settings.maxDailyLossPercent) / 100;
+      const amt = Number(((activeCapitalBasis * settings.maxDailyLossPercent) / 100).toFixed(2));
       return {
         isConfigured: true,
         limitAmount: amt,
@@ -103,7 +93,7 @@ export const RiskSnapshot: React.FC<RiskSnapshotProps> = ({
       limitAmount: null,
       label: null,
     };
-  }, [settings, activeCurrency, activeRateRecord]);
+  }, [settings, activeCapitalBasis, activeCurrency, activeRateRecord]);
 
   const dailyLossUsagePercent = useMemo(() => {
     if (!dailyLossConfig.isConfigured || !dailyLossConfig.limitAmount) return null;

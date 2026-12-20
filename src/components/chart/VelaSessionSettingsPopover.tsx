@@ -102,13 +102,13 @@ export const VelaSessionSettingsPopover: React.FC<VelaSessionSettingsPopoverProp
       className="absolute top-2 right-2 z-30 w-[calc(100%-1rem)] max-w-[332px] max-h-[calc(100%-1rem)] overflow-y-auto rounded-xl bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] shadow-[0_12px_32px_-8px_rgba(15,23,42,0.14)] dark:shadow-[0_16px_40px_-8px_rgba(0,0,0,0.7)] text-[#0F172A] dark:text-[#F2F4F7] text-xs select-none animate-in fade-in duration-150"
     >
       {/* Header */}
-      <div className="sticky top-0 z-10 flex items-center justify-between px-4 py-3 bg-white dark:bg-[#101318] border-b border-[#E4E4E7] dark:border-[#20252D]">
+      <div className="sticky top-0 z-10 flex items-center justify-between px-4 py-2.5 bg-white dark:bg-[#101318] border-b border-[#E4E4E7] dark:border-[#20252D]">
         <div className="min-w-0">
           <h4 className="text-[13px] font-semibold tracking-tight text-[#0F172A] dark:text-[#F2F4F7] leading-tight">
             {tr('Pengaturan Sesi', 'Session Settings')}
           </h4>
-          <p className="mt-0.5 text-[11px] text-[#526071] dark:text-[#929BA9]">
-            {tr('Waktu WIB · Update langsung di chart', 'WIB hours · Updates live on chart')}
+          <p className="mt-0.5 text-[10.5px] text-[#526071] dark:text-[#929BA9]">
+            {tr('Waktu WIB · Sinkron langsung', 'WIB hours · Live sync')}
           </p>
         </div>
         <div className="flex items-center gap-1 shrink-0">
@@ -118,7 +118,7 @@ export const VelaSessionSettingsPopover: React.FC<VelaSessionSettingsPopoverProp
             title={tr('Kembalikan ke pengaturan awal', 'Reset to defaults')}
             className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-[#E4E4E7] dark:border-[#20252D] bg-[#FAFAFA] dark:bg-[#161A22] hover:bg-[#F4F4F5] dark:hover:bg-[#1D222C] text-[11px] font-medium text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] transition-colors cursor-pointer whitespace-nowrap"
           >
-            <RotateCcw className="h-3 w-3" />
+            <RotateCcw className="h-3 w-3 stroke-[1.75]" />
             <span>Reset</span>
           </button>
           <button
@@ -127,7 +127,7 @@ export const VelaSessionSettingsPopover: React.FC<VelaSessionSettingsPopoverProp
             aria-label={tr('Tutup pengaturan sesi', 'Close session settings')}
             className="inline-flex items-center justify-center h-7 w-7 rounded-lg text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] transition-colors cursor-pointer"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3.5 w-3.5 stroke-[1.75]" />
           </button>
         </div>
       </div>

@@ -277,7 +277,7 @@ export const ArgumentDetailSheet: React.FC<ArgumentDetailSheetProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={item.tag}
+      aria-label={isEn ? item.tagEn || item.tag : item.tag}
       data-testid="argument-detail-panel"
       onClick={onClose}
       className="fixed inset-0 z-50 bg-black/60 dark:bg-black/75 flex items-end sm:items-center justify-center sm:p-4"
@@ -309,7 +309,7 @@ export const ArgumentDetailSheet: React.FC<ArgumentDetailSheetProps> = ({
               <span className="text-[#526071] dark:text-[#929BA9]">{pillarLabel(item.pillar)}</span>
             </div>
             <h3 className="text-sm sm:text-base font-bold text-[#0F172A] dark:text-[#F2F4F7]">
-              {item.tag}
+              {isEn ? item.tagEn || item.tag : item.tag}
             </h3>
           </div>
           <button
@@ -697,12 +697,12 @@ export const PlaybookSheet: React.FC<PlaybookSheetProps> = ({ isOpen, onClose })
     {
       badge: '04 · KONFIRMASI LINTAS ASET',
       title: tr(
-        'Validasi 4 Instrumen Intermarket & Aturan Pindah Haluan',
-        '4-Asset Intermarket Validation & Dynamic Pivot Rules'
+        'Validasi 4 Instrumen Intermarket & Perubahan Arah',
+        '4-Asset Intermarket Validation & Directional Shift'
       ),
       body: tr(
-        'Peluang BUY XAU/USD paling valid ketika DXY serta imbal hasil obligasi AS (US02Y & US10Y) melemah bersamaan. Jika angka Actual meleset ekstrem dari Forecast hingga memicu badge PINDAH HALUAN, ikuti arah skenario pasca-rilis yang baru.',
-        'XAU/USD BUY setups are strongest when DXY and US Treasury yields (US02Y & US10Y) weaken together. If Actual figures deviate sharply from Forecast and trigger a PIVOT OVERRIDE badge, follow the updated post-release scenario.'
+        'Peluang BUY XAU/USD paling valid ketika DXY serta imbal hasil obligasi AS (US02Y & US10Y) melemah bersamaan. Jika angka Actual meleset ekstrem dari Forecast hingga memicu badge PERUBAHAN ARAH, ikuti arah skenario pasca-rilis yang baru.',
+        'XAU/USD BUY setups are strongest when DXY and US Treasury yields (US02Y & US10Y) weaken together. If Actual figures deviate sharply from Forecast and trigger a DIRECTIONAL SHIFT badge, follow the updated post-release scenario.'
       ),
     },
   ];
@@ -711,7 +711,7 @@ export const PlaybookSheet: React.FC<PlaybookSheetProps> = ({ isOpen, onClose })
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={tr('Panduan Pre-News & 12 Hukum Makro', 'Pre-News & 12 Macro Rules Playbook')}
+      aria-label={tr('Panduan Pre-News & Prinsip Makro', 'Pre-News & Macro Principles Playbook')}
       data-testid="macro-playbook-sheet"
       onClick={onClose}
       className="fixed inset-0 z-50 bg-black/60 dark:bg-black/75 flex items-end sm:items-center justify-center sm:p-4"
@@ -728,7 +728,7 @@ export const PlaybookSheet: React.FC<PlaybookSheetProps> = ({ isOpen, onClose })
               {tr('PLAYBOOK EKSEKUSI MAKRO · XAU/USD', 'MACRO EXECUTION PLAYBOOK · XAU/USD')}
             </span>
             <h3 className="text-base font-bold text-[#0F172A] dark:text-[#F2F4F7] mt-0.5">
-              {tr('Panduan Pre-News & 12 Hukum Makro', 'Pre-News & 12 Macro Rules Playbook')}
+              {tr('Panduan Pre-News & Prinsip Makro', 'Pre-News & Macro Principles Playbook')}
             </h3>
           </div>
           <button

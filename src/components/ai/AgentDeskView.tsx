@@ -294,16 +294,16 @@ export const AgentDeskView: React.FC<AgentDeskViewProps> = ({ trades, settings, 
     () =>
       language === 'en'
         ? [
-            'Where is live XAU/USD price right now?',
-            'What is today’s market direction? Will it spike first?',
-            'Check my journal performance & active risk right now',
-            'Are my open positions aligned with today’s news?',
+            'Check today’s news & Fed speech: buy/sell & spike first?',
+            'Where is Fundamental Gold (1D/1W/1M) & BTC bias right now?',
+            'Audit my journal performance & active risk right now',
+            'Are my open positions safe ahead of tonight’s news?',
           ]
         : [
-            'Harga XAUUSD saat ini di angka berapa?',
-            'Hari ini market mau kemana? Bakal spike dulu ga?',
+            'Info news & speech hari ini: buy/sell & bakal spike dulu ga?',
+            'Bias Fundamental Gold (1D/1W/1M) & BTC sekarang kemana?',
             'Cek perkembangan jurnal & risiko akun saya sekarang',
-            'Posisi aktif saya aman ga sama berita hari ini?',
+            'Posisi aktif saya aman ga sama news malam ini?',
           ],
     [language]
   );

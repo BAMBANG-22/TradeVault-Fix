@@ -1239,7 +1239,7 @@ export const MarketChartView: React.FC<MarketChartViewProps> = ({
                 : 'bg-transparent border-[#E4E4E7] dark:border-[#20252D] text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] hover:bg-[#FAFAFA] dark:hover:bg-[#161A22]'
             }`}
           >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <SlidersHorizontal className="h-3.5 w-3.5 stroke-[1.75]" />
           </button>
 
           <button
@@ -1265,12 +1265,12 @@ export const MarketChartView: React.FC<MarketChartViewProps> = ({
           >
             {isImmersive ? (
               <>
-                <Minimize2 className="h-3.5 w-3.5 shrink-0" />
+                <Minimize2 className="h-3.5 w-3.5 stroke-[1.75] shrink-0" />
                 <span className="hidden xs:inline sm:inline">{tr('Keluar', 'Exit')}</span>
               </>
             ) : (
               <>
-                <Maximize2 className="h-3.5 w-3.5 shrink-0" />
+                <Maximize2 className="h-3.5 w-3.5 stroke-[1.75] shrink-0" />
                 <span className="hidden sm:inline">{tr('Penuh', 'Full')}</span>
               </>
             )}

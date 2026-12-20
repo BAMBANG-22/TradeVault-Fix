@@ -38,6 +38,7 @@ import {
   isSnapshotFresh,
   analyzeMacroEvent,
   computeDualHorizonAnalysis,
+  buildSynchronizedExecutionTactic,
   groupCalendarEventsBySlot,
   isPrimaryHighImpactEvent,
   isRelevantUsdMacroEvent,
@@ -47,6 +48,8 @@ import {
   formatTimestampWib,
   formatLiveUpdateClockWib,
   createUnavailableFedWatchState,
+  getUpcomingFomcMeetingInfo,
+  isFedWatchMeetingStale,
   computePreNewsLockState,
   evaluateSingleEventForGold,
   evaluateBreakingHeadlineContext,
@@ -195,9 +198,12 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
         );
         const prevFedMs = prev.cmeFedWatch?.updatedAt ? Date.parse(prev.cmeFedWatch.updatedAt) : 0;
         const nextFedMs = latestFedWatch?.updatedAt ? Date.parse(latestFedWatch.updatedAt) : 0;
+        const prevFedStale = isFedWatchMeetingStale(prev.cmeFedWatch);
+        const nextFedValid = Boolean(latestFedWatch?.isAvailable && !isFedWatchMeetingStale(latestFedWatch));
         const fedWatchNewer = Boolean(
-          latestFedWatch?.isAvailable &&
+          nextFedValid &&
             (!prev.cmeFedWatch?.isAvailable ||
+              prevFedStale ||
               (Number.isFinite(nextFedMs) && nextFedMs > (Number.isFinite(prevFedMs) ? prevFedMs : 0)))
         );
         if (!eventsChanged && !fedWatchNewer) return prev;
@@ -985,13 +991,18 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
     };
   }, [snapshot?.analyzedAt, activeMatrix?.primaryEvent?.title]);
 
+  const upcomingFomcInfo = useMemo(() => getUpcomingFomcMeetingInfo(), [snapshot?.analyzedAt]);
+
   const activeFedWatch: CmeFedWatchState = useMemo(() => {
-    return (
-      activeMatrix?.cmeFedWatch ||
-      snapshot?.cmeFedWatch ||
-      createUnavailableFedWatchState()
-    );
-  }, [activeMatrix, snapshot]);
+    const candidate = activeMatrix?.cmeFedWatch || snapshot?.cmeFedWatch;
+    if (candidate && candidate.isAvailable && !isFedWatchMeetingStale(candidate)) {
+      return candidate;
+    }
+    return {
+      ...createUnavailableFedWatchState(),
+      fomcMeetingDate: isEn ? upcomingFomcInfo.labelEn : upcomingFomcInfo.labelId,
+    };
+  }, [activeMatrix, snapshot, isEn, upcomingFomcInfo]);
 
   const contextualBreakingNews = useMemo(() => {
     const rawList = snapshot?.breakingNews || [];
@@ -1669,22 +1680,6 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
   const simultaneousCount = clusterEvents.length;
   const activeClusterTitles = clusterEvents.map((e) => e.title).join(' & ');
 
-  const isStrongOneWay =
-    activeMatrix.isStrongOneWayBias ??
-    (activeMatrix.buyProbability >= 60 || activeMatrix.sellProbability >= 60);
-
-  const t5TacticId =
-    activeMatrix.t5ExecutionTacticId ||
-    (isStrongOneWay
-      ? 'BIAS 1 ARAH KUAT (FINAL T-5M) — Siapkan setup dan kalkulasi lot di area struktur M1/M5 sebelum detik rilis, gunakan SL ketat.'
-      : 'POTENSI SPIKE 2 ARAH / WHIPSAW (FINAL T-5M) — Tahan entry sebelum rilis; biarkan likuiditas 1–2 menit pertama tersapu terlebih dahulu.');
-
-  const t5TacticEn =
-    activeMatrix.t5ExecutionTacticEn ||
-    (isStrongOneWay
-      ? 'STRONG 1-WAY BIAS (FINAL T-5M) — Prepare setup and lot calculation at M1/M5 structure before release second, use tight SL.'
-      : '2-WAY SPIKE / WHIPSAW RISK (FINAL T-5M) — Hold entry before release; let the first 1–2 minutes liquidity sweep complete first.');
-
   const lockInfo = computePreNewsLockState(snapshot.calendarEvents, nowMs, primaryEv.id);
   const primaryTimeMs = new Date(primaryEv.date).getTime();
   const isSelectedPrimaryReleased = Number.isFinite(primaryTimeMs) && primaryTimeMs <= nowMs;
@@ -1948,6 +1943,57 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
       .trim();
   };
 
+  // Live synchronized T-5M tactic combining probability, Dual-Horizon (incl. live AMD/Confluence),
+  // simultaneous release conflict, and anti-sweep triggers so Points 1, 2, and 3 never contradict.
+  const syncedExecutionTactic = buildSynchronizedExecutionTactic({
+    dominantBias: activeMatrix.dominantBias,
+    buyProbability: activeMatrix.buyProbability,
+    sellProbability: activeMatrix.sellProbability,
+    movementType: dualHorizon.movementType,
+    simultaneousAlignment: activeMatrix.simultaneousAlignment,
+    hasAntiSweepReasons: antiSweepReasons.length > 0,
+  });
+
+  const isTwoWayWarningActive = syncedExecutionTactic.isTwoWaySweepRisk;
+
+  const executionPoint2Body =
+    activeMatrix.simultaneousAlignment === 'CONFLICTING_WHIPSAW'
+      ? stripBiasRepetition(
+          (isEn ? activeMatrix.whipsawWarningEn : activeMatrix.whipsawWarningId) ||
+            (isEn ? dualHorizon.movementSummaryEn : dualHorizon.movementSummaryId)
+        )
+      : dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST'
+      ? stripBiasRepetition(isEn ? dualHorizon.movementSummaryEn : dualHorizon.movementSummaryId)
+      : antiSweepReasons.length > 0
+      ? stripBiasRepetition(antiSweepReasons[0])
+      : !syncedExecutionTactic.hasStrongDirectionalProb
+      ? tr(
+          'Probabilitas arah masih berimbang (belum mencapai ambang dominan ≥60%). Rilis berita rawan memicu spike 2 arah / whipsaw; tahan entry di detik 00:00 dan tunggu penutupan struktur M5/M15.',
+          'Directional probability remains balanced (below the ≥60% conviction threshold). Release carries 2-way spike / whipsaw risk; hold entries at 00:00 and wait for M5/M15 structure confirmation.'
+        )
+      : tr(
+          'Risiko whipsaw rendah (pola ekspansi 1 arah bersih). Tetap hindari market order di detik 00:00 saat spread melebar; gunakan order terukur setelah struktur M1/M5 tervalidasi.',
+          'Low whipsaw risk (clean 1-way expansion regime). Still avoid market orders right at 00:00 when spreads widen; use measured orders after M1/M5 structure validates.'
+        );
+
+  const executionPoint3Steps = actionPlanLines
+    .map((l) => l.replace(/^\d+[\).\s-]*/, '').trim())
+    .filter(
+      (l) =>
+        Boolean(l) &&
+        !/\b(FINAL\s*T-5M|BIAS\s+1\s+ARAH\s+KUAT|STRONG\s+1-WAY\s+BIAS|POTENSI\s+SPIKE\s+2\s+ARAH|TWO-WAY\s+SPIKE\s*\/\s*WHIPSAW|BIAS\s+UTAMA\s+(?:BUY|SELL)\s+KUAT)\b/i.test(
+          l
+        )
+    )
+    .slice(0, 2)
+    .map((l) => {
+      const cleaned = stripBiasRepetition(l);
+      if (!isTwoWayWarningActive) return cleaned;
+      return cleaned
+        .replace(/\b(SELL|BUY)\s+1\s+Arah\b/gi, '$1 pasca-sweep')
+        .replace(/\b1-Way\s+(SELL|BUY)\b/gi, 'post-sweep $1');
+    });
+
   const conciseExecutionPoints: Array<{ title: string; body: string; tone?: 'normal' | 'warning' }> = [
     {
       title: isSelectedPrimaryReleased
@@ -1963,34 +2009,22 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
               'Jadwal rilis telah lewat namun angka Actual sedang disinkronkan. Tahan entry hingga selisih Actual vs Forecast terkonfirmasi.',
               'Release time has passed while Actual figures are syncing. Hold entry until Actual vs Forecast deviation is confirmed.'
             )
-        : stripBiasRepetition(isEn ? t5TacticEn : t5TacticId),
+        : stripBiasRepetition(
+            isEn
+              ? syncedExecutionTactic.t5ExecutionTacticEn
+              : syncedExecutionTactic.t5ExecutionTacticId
+          ),
       tone: 'normal',
     },
     {
       title: tr('2. Mitigasi Whipsaw & Likuiditas', '2. Whipsaw & Liquidity Mitigation'),
-      body: stripBiasRepetition(
-        (isEn ? activeMatrix.whipsawWarningEn : activeMatrix.whipsawWarningId) ||
-          (dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST'
-            ? isEn
-              ? dualHorizon.movementSummaryEn
-              : dualHorizon.movementSummaryId
-            : tr(
-                'Hindari market order di detik 00:00 saat spread melebar; gunakan limit/stop terukur setelah struktur M5 tervalidasi.',
-                'Avoid market orders at 00:00 when spreads widen; use measured orders after M5 structure validates.'
-              ))
-      ),
-      tone:
-        dualHorizon.movementType === 'TWO_WAY_SWEEP_FIRST' || Boolean(activeMatrix.whipsawWarningId)
-          ? 'warning'
-          : 'normal',
+      body: executionPoint2Body,
+      tone: isTwoWayWarningActive ? 'warning' : 'normal',
     },
     {
       title: tr('3. Eksekusi & Manajemen Risiko', '3. Execution & Risk Management'),
       body:
-        actionPlanLines
-          .slice(0, 2)
-          .map((l) => stripBiasRepetition(l.replace(/^\d+[\).\s-]*/, '')))
-          .join(' ') ||
+        executionPoint3Steps.join(' ') ||
         tr(
           'Batasi risiko maksimal 0.5%–1.0% ekuitas per transaksi dan tempatkan Stop Loss di luar ekor spike M5.',
           'Cap risk at 0.5%–1.0% equity per trade and place Stop Loss beyond the M5 spike wick.'
@@ -2134,7 +2168,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
             <button
               type="button"
               onClick={() => setShowPlaybookGuide(true)}
-              title={tr('Playbook Pre-News & 12 Hukum Makro', 'Pre-News & 12 Macro Rules Playbook')}
+              title={tr('Playbook Pre-News & Prinsip Makro', 'Pre-News & Macro Principles Playbook')}
               className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-[#101318] border border-[#E4E4E7] dark:border-[#20252D] hover:bg-[#F4F4F5] dark:hover:bg-[#161A22] text-xs font-semibold text-[#526071] dark:text-[#929BA9] hover:text-[#0F172A] dark:hover:text-[#F2F4F7] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F172A]/35 dark:focus-visible:ring-white/35"
             >
               <Info className="w-3.5 h-3.5 stroke-[1.75]" />
@@ -2608,7 +2642,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                                 : 'text-[#E11D48] dark:text-[#E05260]'
                             }`}
                           >
-                            · {tr('PINDAH HALUAN', 'PIVOT OVERRIDE')}
+                            · {tr('PERUBAHAN ARAH', 'DIRECTIONAL SHIFT')}
                           </span>
                         )}
                       </div>
@@ -3238,6 +3272,9 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                     <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] truncate">
                       {activeFedWatch.fomcMeetingDate}
                     </p>
+                    <p className="text-[10.5px] font-mono-numbers tabular-nums text-[#526071] dark:text-[#929BA9] truncate">
+                      {isEn ? upcomingFomcInfo.decisionWibLabelEn : upcomingFomcInfo.decisionWibLabelId} · US {upcomingFomcInfo.etAbbr}
+                    </p>
                   </div>
 
                   <span
@@ -3552,7 +3589,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       </span>
                       <span className="text-[11px] font-mono-numbers font-bold uppercase text-[#0F172A] dark:text-[#F2F4F7]">
                         {threeSystemState.system2PostNews.shiftVsPreNews === 'REVERSED_PIVOT'
-                          ? tr('PINDAH HALUAN', 'REVERSED PIVOT')
+                          ? tr('PERUBAHAN ARAH', 'DIRECTIONAL SHIFT')
                           : threeSystemState.system2PostNews.shiftVsPreNews === 'STRENGTHENED'
                           ? tr('MENINGKAT', 'STRENGTHENED')
                           : threeSystemState.system2PostNews.shiftVsPreNews === 'WEAKENED'
@@ -3588,9 +3625,77 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       <div style={{ width: `${threeSystemState.system2PostNews.mixedProbability}%` }} className="bg-[#A1A1AA] dark:bg-[#3A4250]" />
                       <div style={{ width: `${threeSystemState.system2PostNews.sellProbability}%` }} className="bg-[#E11D48] dark:bg-[#E05260]" />
                     </div>
-                    <p className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
-                      {isEn ? threeSystemState.system2PostNews.summaryEn : threeSystemState.system2PostNews.summaryId}
-                    </p>
+                    {(() => {
+                      const postSys = threeSystemState.system2PostNews;
+                      const postHeadline = isEn
+                        ? postSys.narrativeHeadlineEn
+                        : postSys.narrativeHeadlineId;
+                      const postPoints = isEn
+                        ? postSys.narrativePointsEn
+                        : postSys.narrativePointsId;
+                      const hasNarrative = Boolean(
+                        postSys.hasVerifiedActual && (postHeadline || (postPoints && postPoints.length > 0))
+                      );
+
+                      if (!hasNarrative) {
+                        return (
+                          <p className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
+                            {isEn ? postSys.summaryEn : postSys.summaryId}
+                          </p>
+                        );
+                      }
+
+                      return (
+                        <div
+                          data-testid="macro-post-news-causal-narrative"
+                          className="pt-2.5 border-t border-[#E4E4E7] dark:border-[#20252D] space-y-2"
+                        >
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#526071] dark:text-[#929BA9] block">
+                            {tr('Narasi Evaluasi Post-News:', 'Post-News Causal Narrative:')}
+                          </span>
+                          {postHeadline && (
+                            <p className="text-xs font-semibold text-[#0F172A] dark:text-[#F2F4F7] leading-snug">
+                              {postHeadline}
+                            </p>
+                          )}
+                          {postPoints && postPoints.length > 0 && (
+                            <ul className="space-y-1.5 text-xs text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed">
+                              {postPoints.map((point, idx) => {
+                                const colonIdx = point.indexOf(':');
+                                const hasLead = colonIdx > 0 && colonIdx <= 44;
+                                const lead = hasLead ? point.slice(0, colonIdx + 1) : '';
+                                const rest = hasLead ? point.slice(colonIdx + 1) : point;
+                                return (
+                                  <li key={idx} className="flex items-start gap-2">
+                                    <span
+                                      className="font-mono-numbers tabular-nums text-[11px] font-semibold text-[#526071] dark:text-[#929BA9] shrink-0 pt-0.5"
+                                      aria-hidden="true"
+                                    >
+                                      {idx + 1}.
+                                    </span>
+                                    <span className="flex-1 text-editorial-justify">
+                                      {hasLead ? (
+                                        <>
+                                          <strong className="font-semibold text-[#0F172A] dark:text-[#F2F4F7]">
+                                            {lead}
+                                          </strong>
+                                          {rest}
+                                        </>
+                                      ) : (
+                                        point
+                                      )}
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                          <p className="pt-1 text-[11px] text-[#526071] dark:text-[#929BA9] leading-relaxed">
+                            {isEn ? postSys.summaryEn : postSys.summaryId}
+                          </p>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -3662,6 +3767,11 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                             </React.Fragment>
                           ))}
                       </div>
+                      {(isEn ? item.narrativeHeadlineEn : item.narrativeHeadlineId) && (
+                        <p className="text-[11px] text-[#526071] dark:text-[#929BA9] leading-snug">
+                          {isEn ? item.narrativeHeadlineEn : item.narrativeHeadlineId}
+                        </p>
+                      )}
                     </div>
                     <div className="flex items-center gap-3 font-mono-numbers tabular-nums shrink-0">
                       <span
@@ -4361,7 +4471,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       >
                         <div className="min-w-0 space-y-1">
                           <span className="text-[11px] font-semibold text-[#059669] dark:text-[#00A878] block">
-                            {pillarBadgeLabel(arg.pillar)} · {arg.tag}
+                            {pillarBadgeLabel(arg.pillar)} · {isEn ? arg.tagEn || arg.tag : arg.tag}
                           </span>
                           <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
                             {isEn ? arg.textEn : arg.textId}
@@ -4395,7 +4505,7 @@ export const MacroNewsView: React.FC<MacroNewsViewProps> = ({ isActive = true })
                       >
                         <div className="min-w-0 space-y-1">
                           <span className="text-[11px] font-semibold text-[#E11D48] dark:text-[#E05260] block">
-                            {pillarBadgeLabel(arg.pillar)} · {arg.tag}
+                            {pillarBadgeLabel(arg.pillar)} · {isEn ? arg.tagEn || arg.tag : arg.tag}
                           </span>
                           <p className="text-xs sm:text-[13px] text-[#0F172A] dark:text-[#F2F4F7] leading-relaxed text-editorial-justify">
                             {isEn ? arg.textEn : arg.textId}

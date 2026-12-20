@@ -43,7 +43,8 @@ import {
   loadOfflineActualsArchive,
 } from './macroNewsEngine';
 import { loadCachedPolymarketMacroSnapshot, fetchPolymarketMacroSentiment } from './polymarketMacroSentiment';
-import { SMC_OFFLINE_SIGNALS_STORAGE_KEY } from './xauSmartHeatmap';
+import { loadLocalCachedFundamentalBtcSnapshotSync } from './btcFundamentalEngine';
+import { SMC_OFFLINE_SIGNALS_STORAGE_KEY, buildXauSmartHeatmap } from './xauSmartHeatmap';
 import { inspectMacroSyncConsistency } from './apkDiagnostics';
 import { recordAppDiagnosticEvent } from './devDiagnosticsStore';
 import {
@@ -51,6 +52,7 @@ import {
   getCachedLatestXauUsdQuoteSync,
 } from './velaTradeVaultProvider';
 import {
+  executeClientSideFundamentalBtcAnalysis,
   executeClientSideFundamentalGoldAnalysis,
   executeClientSideMacroAnalysis,
 } from './clientSideMacroAnalyzer';
@@ -353,6 +355,15 @@ export interface AgentDeskMessage {
   detectedAgentName?: string;
 }
 
+export type AgentDomainTag =
+  | 'TRADE_NEWS'
+  | 'FUNDAMENTAL_GOLD'
+  | 'FUNDAMENTAL_BTC'
+  | 'CYCLE_SMC'
+  | 'JOURNAL_APP'
+  | 'LIVE_PRICE'
+  | 'CASUAL_GENERAL';
+
 export interface AgentDeskAbsorbedSummary {
   tradesCount: number;
   closedCount: number;
@@ -362,6 +373,8 @@ export interface AgentDeskAbsorbedSummary {
   macroAnalyzedAt: string | null;
   fundamentalBias: string | null;
   fundamentalAnalyzedAt: string | null;
+  fundamentalBtcBias?: string | null;
+  fundamentalBtcPrice?: number | null;
   polymarketCount: number;
   xauPrice: number | null;
   xauSource: string | null;
@@ -408,6 +421,7 @@ const MAX_SESSION_ARCHIVE_ITEMS = 15;
 const XAU_LIVE_TTL_MS = 50_000;
 const MACRO_AUTO_SYNC_MAX_AGE_MS = 25 * 60_000;
 const FUNDAMENTAL_AUTO_SYNC_MAX_AGE_MS = 30 * 60_000;
+const BTC_FUNDAMENTAL_AUTO_SYNC_MAX_AGE_MS = 30 * 60_000;
 const POLYMARKET_AUTO_SYNC_MAX_AGE_MS = 25 * 60_000;
 
 let cachedLiveXauQuote: LiveXauUsdQuote | null = null;
@@ -699,6 +713,7 @@ function isTimestampStale(isoString: string | undefined | null, maxAgeMs: number
 export async function syncAgentDeskLiveContext(options?: {
   forcePrice?: boolean;
   syncMarketFeeds?: boolean;
+  domains?: AgentDomainTag[];
   language?: 'id' | 'en';
   onStatus?: (text: string | null) => void;
 }): Promise<void> {
@@ -713,10 +728,19 @@ export async function syncAgentDeskLiveContext(options?: {
     if (coversFeeds && coversForcePrice) {
       return;
     }
-    // In-flight sync was a lighter background check (e.g. price-only on tab open); continue to sync needed feeds!
   }
 
   const isEn = options?.language === 'en';
+  const domainSet = new Set<AgentDomainTag>(options?.domains || []);
+  const syncAllMarket = Boolean(options?.syncMarketFeeds) && domainSet.size === 0;
+  const wantMacro =
+    syncAllMarket ||
+    domainSet.has('TRADE_NEWS') ||
+    domainSet.has('CYCLE_SMC') ||
+    domainSet.has('FUNDAMENTAL_GOLD');
+  const wantGoldFund = syncAllMarket || domainSet.has('FUNDAMENTAL_GOLD');
+  const wantBtcFund = domainSet.has('FUNDAMENTAL_BTC');
+
   const existingQuote = getLatestKnownXauUsdQuote();
   const needXau =
     Boolean(options?.forcePrice) ||
@@ -726,6 +750,7 @@ export async function syncAgentDeskLiveContext(options?: {
 
   const macro = loadLocalCachedMacroSnapshotSync();
   const fundamental = loadLocalCachedFundamentalGoldSnapshotSync();
+  const fundamentalBtc = loadLocalCachedFundamentalBtcSnapshotSync();
   const polymarket = loadCachedPolymarketMacroSnapshot();
 
   const todayLocalKey = getTodayLocalDateKey();
@@ -736,17 +761,33 @@ export async function syncAgentDeskLiveContext(options?: {
 
   const needMacro =
     Boolean(options?.syncMarketFeeds) &&
+    wantMacro &&
     (!macro || macroCrossedMidnight || isTimestampStale(macro.analyzedAt, MACRO_AUTO_SYNC_MAX_AGE_MS));
   const needFundamental =
     Boolean(options?.syncMarketFeeds) &&
+    wantGoldFund &&
     (!fundamental || isTimestampStale(fundamental.analyzedAt, FUNDAMENTAL_AUTO_SYNC_MAX_AGE_MS));
+  const needFundamentalBtc =
+    Boolean(options?.syncMarketFeeds) &&
+    wantBtcFund &&
+    (!fundamentalBtc || isTimestampStale(fundamentalBtc.analyzedAt, BTC_FUNDAMENTAL_AUTO_SYNC_MAX_AGE_MS));
   const needPolymarket =
     Boolean(options?.syncMarketFeeds) &&
+    (wantMacro || wantGoldFund) &&
     (!polymarket || !polymarket.events?.length || isTimestampStale(polymarket.fetchedAt, POLYMARKET_AUTO_SYNC_MAX_AGE_MS));
 
-  if (!needXau && !needMacro && !needFundamental && !needPolymarket) {
+  if (!needXau && !needMacro && !needFundamental && !needFundamentalBtc && !needPolymarket) {
     return;
   }
+
+  // If the user already has local snapshots cached for the target domain, cap sync wait tighter
+  // so APK chat stays snappy and doesn't lose budget before calling the LLM.
+  const hasWarmLocalCache = Boolean(
+    (!needMacro || macro) &&
+      (!needFundamental || fundamental) &&
+      (!needFundamentalBtc || fundamentalBtc)
+  );
+  const syncTimeoutMs = hasWarmLocalCache ? 3_500 : 6_000;
 
   inFlightSyncIncludedFeeds = Boolean(options?.syncMarketFeeds);
   inFlightSyncForcedPrice = Boolean(options?.forcePrice);
@@ -765,10 +806,13 @@ export async function syncAgentDeskLiveContext(options?: {
       if (needFundamental) {
         tasks.push(executeClientSideFundamentalGoldAnalysis({ forceRefresh: false }));
       }
+      if (needFundamentalBtc) {
+        tasks.push(executeClientSideFundamentalBtcAnalysis({ forceRefresh: false }));
+      }
       if (needPolymarket) {
         tasks.push(fetchPolymarketMacroSentiment({ forceRefresh: true }));
       }
-      const syncCap = new Promise<void>((resolve) => setTimeout(resolve, 8_000));
+      const syncCap = new Promise<void>((resolve) => setTimeout(resolve, syncTimeoutMs));
       await Promise.race([Promise.allSettled(tasks), syncCap]);
     } finally {
       options?.onStatus?.(null);
@@ -1440,7 +1484,7 @@ export function buildAgentDeskContext(
   language: 'id' | 'en',
   options?: {
     message?: string;
-    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    history?: Array<{ role: string; content: string }>;
   }
 ): {
   context: Record<string, unknown>;
@@ -1716,46 +1760,42 @@ export function buildAgentDeskContext(
     [...allDailyGrowth].reverse().find((d) => d.date < todayDateKey) || null;
   const latestActiveDay = allDailyGrowth.length > 0 ? allDailyGrowth[allDailyGrowth.length - 1] : null;
 
-  const querySyncCheck = options?.message ? classifyClientSyncNeed(options.message) : null;
-  const msgLowerForScope = (options?.message || '').toLowerCase();
-  const hasExplicitJournalIntentInMsg = Boolean(
-    options?.message &&
-      /\b(jurnal|journal|trade\s+(?:saya|ku|aku|kemarin|kemaren|hari\s+ini|tgl|tanggal|minggu|bulan|tadi|malam)|evaluasi|audit|rekap|profit|loss|rugi|win\s?rate|profit\s?factor|drawdown|dd|equity|saldo|balance|lot|risiko|risk|posisi|open|planned|hit\s*tp|hit\s*sl|manual\s*close|close\s*manual|rasio|rr|r[\s-]?multiple|disiplin|kebiasaan|bocor|kesalahan|mistake|emosi|checklist|playbook|grow|growth|selisih|compound|monte\s?carlo|simulasi|kalkulator)\b/i.test(
-        msgLowerForScope
-      )
-  );
-  const hasExplicitMacroIntentInMsg = Boolean(
-    options?.message &&
-      (querySyncCheck?.needsMarket ||
-        /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|powell|polymarket|dxy|yield|us10y|us02y|usoil|oil|cycle|siklus|confluence|astronacci|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|kalender\s+ekonomi|jadwal\s+news)\b/i.test(
-          msgLowerForScope
-        ))
+  const domainClassification = options?.message
+    ? classifyAgentDomains(options.message, options.history || [])
+    : {
+        activeDomains: ['JOURNAL_APP'] as AgentDomainTag[],
+        intentKind: 'MARKET_OR_JOURNAL' as const,
+        needsPrice: false,
+        needsMarket: false,
+        isGreetingOrRename: false,
+        asksBtc: false,
+      };
+  const activeDomains = domainClassification.activeDomains;
+  const hasJournalDomain = activeDomains.includes('JOURNAL_APP');
+  const hasAnyMarketDomain = activeDomains.some(
+    (d) => d === 'TRADE_NEWS' || d === 'FUNDAMENTAL_GOLD' || d === 'FUNDAMENTAL_BTC' || d === 'CYCLE_SMC'
   );
   const queryTopicScope:
     | 'PURE_MACRO_NEWS'
     | 'LIVE_PRICE'
     | 'PURE_JOURNAL_OR_APP'
     | 'MARKET_AND_JOURNAL'
-    | 'CASUAL_OR_GENERAL' =
-    querySyncCheck?.intentKind === 'LIVE_PRICE_CHECK'
-      ? 'LIVE_PRICE'
-      : querySyncCheck?.intentKind === 'SMALL_TALK' || querySyncCheck?.intentKind === 'OUT_OF_SCOPE'
-      ? 'CASUAL_OR_GENERAL'
-      : hasExplicitMacroIntentInMsg && !hasExplicitJournalIntentInMsg
-      ? 'PURE_MACRO_NEWS'
-      : hasExplicitMacroIntentInMsg && hasExplicitJournalIntentInMsg
-      ? 'MARKET_AND_JOURNAL'
-      : hasExplicitJournalIntentInMsg
-      ? 'PURE_JOURNAL_OR_APP'
-      : options?.message
-      ? 'CASUAL_OR_GENERAL'
-      : 'PURE_JOURNAL_OR_APP';
+    | 'CASUAL_OR_GENERAL' = activeDomains.includes('LIVE_PRICE') && activeDomains.length === 1
+    ? 'LIVE_PRICE'
+    : activeDomains.includes('CASUAL_GENERAL') && activeDomains.length === 1
+    ? 'CASUAL_OR_GENERAL'
+    : hasAnyMarketDomain && hasJournalDomain
+    ? 'MARKET_AND_JOURNAL'
+    : hasAnyMarketDomain
+    ? 'PURE_MACRO_NEWS'
+    : hasJournalDomain
+    ? 'PURE_JOURNAL_OR_APP'
+    : 'CASUAL_OR_GENERAL';
 
   // Smart Conversational Period Resolver: scans current message FIRST, then last 4 history turns!
-  // Do NOT inject latestActiveDay (e.g. last night's trade) when user is purely asking about macro news or casual talk.
+  // Only resolve journal period when JOURNAL_APP domain is actually active so pure news/casual queries stay isolated.
   let focusedPeriod: ReturnType<typeof summarizeMicroPeriod> | null = null;
-  const shouldResolveJournalPeriod =
-    queryTopicScope !== 'PURE_MACRO_NEWS' && queryTopicScope !== 'CASUAL_OR_GENERAL' && queryTopicScope !== 'LIVE_PRICE';
+  const shouldResolveJournalPeriod = hasJournalDomain;
 
   if (shouldResolveJournalPeriod) {
     const currentMsgDate = options?.message ? parseDateRangeFromText(options.message, nowDate) : null;
@@ -1885,9 +1925,10 @@ export function buildAgentDeskContext(
       }))
     : [];
 
-  // 2. Online / Cached Market Intelligence (Macro News, Fundamental Gold, FedWatch, Polymarket, SMC)
+  // 2. Online / Cached Market Intelligence (Macro News + Speech, Fundamental Gold, Fundamental BTC, FedWatch, Polymarket, Cycle & SMC)
   const macro = loadLocalCachedMacroSnapshotSync();
   const fundamental = loadLocalCachedFundamentalGoldSnapshotSync();
+  const fundamentalBtc = loadLocalCachedFundamentalBtcSnapshotSync();
   const fedWatch = loadLocalCachedCmeFedWatchSync() || macro?.cmeFedWatch || null;
   const polymarket = loadCachedPolymarketMacroSnapshot();
   const recentActuals = loadOfflineActualsArchive().slice(0, 6);
@@ -1978,81 +2019,263 @@ export function buildAgentDeskContext(
     .slice(-8)
     .reverse();
 
+  // Prioritize Tab Speech (FED_SPEECH) + HIGH impact breaking headlines so speech impacts (Warsh/Waller/Powell) are never truncated
+  const rawBreakingList = Array.isArray(macro?.breakingNews) ? macro.breakingNews : [];
+  const speechAndHighFirst = [
+    ...rawBreakingList.filter((h) => h.channelType === 'FED_SPEECH'),
+    ...rawBreakingList.filter((h) => h.channelType !== 'FED_SPEECH' && h.impact === 'HIGH'),
+    ...rawBreakingList.filter((h) => h.channelType !== 'FED_SPEECH' && h.impact !== 'HIGH'),
+  ];
+  const seenBreakingIds = new Set<string>();
+  const prioritizedBreaking = speechAndHighFirst
+    .filter((h) => {
+      const key = h.id || h.title;
+      if (seenBreakingIds.has(key)) return false;
+      seenBreakingIds.add(key);
+      return true;
+    })
+    .slice(0, 10)
+    .map((h) => ({
+      title: h.title,
+      pubDate: h.pubDate,
+      source: h.source,
+      impact: h.impact,
+      sentiment: h.sentimentForGold,
+      channel: h.channelType,
+      evaluation: (language === 'en' ? h.aiEvaluationEn : h.aiEvaluationId || '').slice(0, 220),
+      matchedKeywords: (h.matchedKeywords || []).slice(0, 5),
+    }));
+
+  const threeSys = macro?.threeSystemState || null;
+  const officialDigest = macro?.officialMacroDigest || null;
+  const sm = macro?.scenarioMatrix || null;
+
   const macroCompact = macro
     ? {
         analyzedAt: macro.analyzedAt,
         sourceMode: macro.sourceMode,
         impactLevel: macro.impactLevel,
         dominantBias: macro.dominantBias,
-        buyProbability: macro.scenarioMatrix?.buyProbability ?? null,
-        sellProbability: macro.scenarioMatrix?.sellProbability ?? null,
-        mixedProbability: macro.scenarioMatrix?.mixedProbability ?? null,
+        buyProbability: sm?.buyProbability ?? null,
+        sellProbability: sm?.sellProbability ?? null,
+        mixedProbability: sm?.mixedProbability ?? null,
+        evaluationMode: sm?.evaluationMode || 'INDIVIDUAL_RELEASE',
         todayDateKey,
         todayEvents,
         upcomingImportantEvents,
         recentReleasedEvents,
-        primaryEvent: macro.scenarioMatrix?.primaryEvent
+        primaryEvent: sm?.primaryEvent
           ? {
-              title: macro.scenarioMatrix.primaryEvent.title,
-              date: macro.scenarioMatrix.primaryEvent.date,
-              localDate: toLocalDateKeyFromIso(macro.scenarioMatrix.primaryEvent.date),
-              impact: macro.scenarioMatrix.primaryEvent.impact,
-              forecast: macro.scenarioMatrix.primaryEvent.forecast,
-              previous: macro.scenarioMatrix.primaryEvent.previous,
-              actual: macro.scenarioMatrix.primaryEvent.actual,
-              eventBiasForGold: macro.scenarioMatrix.primaryEvent.eventBiasForGold,
+              title: sm.primaryEvent.title,
+              date: sm.primaryEvent.date,
+              localDate: toLocalDateKeyFromIso(sm.primaryEvent.date),
+              impact: sm.primaryEvent.impact,
+              forecast: sm.primaryEvent.forecast,
+              previous: sm.primaryEvent.previous,
+              actual: sm.primaryEvent.actual,
+              eventBiasForGold: sm.primaryEvent.eventBiasForGold,
             }
           : null,
         institutionalDeskThesis:
           language === 'en'
-            ? macro.scenarioMatrix?.institutionalDeskThesisEn || macro.scenarioMatrix?.finalTakeEn
-            : macro.scenarioMatrix?.institutionalDeskThesisId || macro.scenarioMatrix?.finalTakeId,
-        actionPlan:
-          language === 'en'
-            ? macro.scenarioMatrix?.actionPlanEn
-            : macro.scenarioMatrix?.actionPlanId,
-        whipsawWarning:
-          language === 'en'
-            ? macro.scenarioMatrix?.whipsawWarningEn
-            : macro.scenarioMatrix?.whipsawWarningId,
-        dynamicPivotTriggered: Boolean(macro.scenarioMatrix?.dynamicPivotTriggered),
+            ? sm?.institutionalDeskThesisEn || sm?.finalTakeEn
+            : sm?.institutionalDeskThesisId || sm?.finalTakeId,
+        actionPlan: language === 'en' ? sm?.actionPlanEn : sm?.actionPlanId,
+        whipsawWarning: language === 'en' ? sm?.whipsawWarningEn : sm?.whipsawWarningId,
+        t5ExecutionTactic:
+          language === 'en' ? sm?.t5ExecutionTacticEn || null : sm?.t5ExecutionTacticId || null,
+        fedSpeechAlertNote:
+          language === 'en' ? sm?.fedSpeechAlertNoteEn || null : sm?.fedSpeechAlertNoteId || null,
+        dynamicPivotTriggered: Boolean(sm?.dynamicPivotTriggered),
         dynamicPivotReason:
-          language === 'en'
-            ? macro.scenarioMatrix?.dynamicPivotReasonEn || null
-            : macro.scenarioMatrix?.dynamicPivotReasonId || null,
-        dualHorizon: macro.scenarioMatrix?.dualHorizon
+          language === 'en' ? sm?.dynamicPivotReasonEn || null : sm?.dynamicPivotReasonId || null,
+        buyArguments: (sm?.buyArguments || []).slice(0, 4).map((a) => ({
+          pillar: a.pillar,
+          tag: language === 'en' ? a.tagEn || a.tag : a.tag,
+          text: (language === 'en' ? a.textEn : a.textId).slice(0, 160),
+        })),
+        sellArguments: (sm?.sellArguments || []).slice(0, 4).map((a) => ({
+          pillar: a.pillar,
+          tag: language === 'en' ? a.tagEn || a.tag : a.tag,
+          text: (language === 'en' ? a.textEn : a.textId).slice(0, 160),
+        })),
+        biasSummaryReasons: (language === 'en' ? sm?.biasSummaryReasonsEn : sm?.biasSummaryReasonsId)?.slice(0, 5) || [],
+        fomcPillarRecap: sm?.fomcPillarRecap
           ? {
-              movementType: macro.scenarioMatrix.dualHorizon.movementType,
-              movementBadge:
+              inflationPillarBias: sm.fomcPillarRecap.inflationPillarBias,
+              inflationSummary:
                 language === 'en'
-                  ? macro.scenarioMatrix.dualHorizon.movementBadgeEn
-                  : macro.scenarioMatrix.dualHorizon.movementBadgeId,
-              initialCatalystBias: macro.scenarioMatrix.dualHorizon.initialCatalystBias,
-              initialCatalystLabel:
+                  ? sm.fomcPillarRecap.inflationPillarSummaryEn
+                  : sm.fomcPillarRecap.inflationPillarSummaryId,
+              laborPillarBias: sm.fomcPillarRecap.laborPillarBias,
+              laborSummary:
                 language === 'en'
-                  ? macro.scenarioMatrix.dualHorizon.initialCatalystLabelEn
-                  : macro.scenarioMatrix.dualHorizon.initialCatalystLabelId,
-              sessionPrimaryBias: macro.scenarioMatrix.dualHorizon.sessionPrimaryBias,
-              sessionPrimaryProbability: macro.scenarioMatrix.dualHorizon.sessionPrimaryProbability,
-              hasSpeechEvent: macro.scenarioMatrix.dualHorizon.hasSpeechEvent,
-              speechEventsNearby: macro.scenarioMatrix.dualHorizon.speechEventsNearby,
-              isPricedIn: macro.scenarioMatrix.dualHorizon.isPricedIn,
-              phase1Minute0to5:
+                  ? sm.fomcPillarRecap.laborPillarSummaryEn
+                  : sm.fomcPillarRecap.laborPillarSummaryId,
+              growthPillarBias: sm.fomcPillarRecap.growthPillarBias,
+              growthSummary:
                 language === 'en'
-                  ? macro.scenarioMatrix.dualHorizon.phase1Minute0to5En
-                  : macro.scenarioMatrix.dualHorizon.phase1Minute0to5Id,
-              phase2Minute15Plus:
-                language === 'en'
-                  ? macro.scenarioMatrix.dualHorizon.phase2Minute15PlusEn
-                  : macro.scenarioMatrix.dualHorizon.phase2Minute15PlusId,
-              spikeTriggerReasons:
-                language === 'en'
-                  ? macro.scenarioMatrix.dualHorizon.spikeTriggerReasonsEn || []
-                  : macro.scenarioMatrix.dualHorizon.spikeTriggerReasonsId || [],
+                  ? sm.fomcPillarRecap.growthPillarSummaryEn
+                  : sm.fomcPillarRecap.growthPillarSummaryId,
+              overallThreePillarsBias: sm.fomcPillarRecap.overallThreePillarsBias,
             }
           : null,
-        threeSystemEffectiveBias: macro.threeSystemState?.effectiveFundamentalBias || null,
-        threeSystemActiveSource: macro.threeSystemState?.effectiveSourceSystem || null,
+        preNewsMarketSentiment: sm?.preNewsFlow?.marketSentiment
+          ? {
+              regime: sm.preNewsFlow.marketSentiment.regime,
+              rumorSetup: sm.preNewsFlow.marketSentiment.rumorSetup,
+              label:
+                language === 'en'
+                  ? sm.preNewsFlow.marketSentiment.labelEn
+                  : sm.preNewsFlow.marketSentiment.labelId,
+              summary:
+                language === 'en'
+                  ? sm.preNewsFlow.marketSentiment.summaryEn
+                  : sm.preNewsFlow.marketSentiment.summaryId,
+            }
+          : null,
+        dualHorizon: sm?.dualHorizon
+          ? {
+              movementType: sm.dualHorizon.movementType,
+              movementBadge:
+                language === 'en'
+                  ? sm.dualHorizon.movementBadgeEn
+                  : sm.dualHorizon.movementBadgeId,
+              movementSummary:
+                language === 'en'
+                  ? sm.dualHorizon.movementSummaryEn
+                  : sm.dualHorizon.movementSummaryId,
+              initialCatalystBias: sm.dualHorizon.initialCatalystBias,
+              initialCatalystLabel:
+                language === 'en'
+                  ? sm.dualHorizon.initialCatalystLabelEn
+                  : sm.dualHorizon.initialCatalystLabelId,
+              initialCatalystReason:
+                language === 'en'
+                  ? sm.dualHorizon.initialCatalystReasonEn
+                  : sm.dualHorizon.initialCatalystReasonId,
+              sessionPrimaryBias: sm.dualHorizon.sessionPrimaryBias,
+              sessionPrimaryProbability: sm.dualHorizon.sessionPrimaryProbability,
+              sessionPrimaryReason:
+                language === 'en'
+                  ? sm.dualHorizon.sessionPrimaryReasonEn
+                  : sm.dualHorizon.sessionPrimaryReasonId,
+              hasSpeechEvent: sm.dualHorizon.hasSpeechEvent,
+              speechEventsNearby: sm.dualHorizon.speechEventsNearby,
+              speechAlertNote:
+                language === 'en'
+                  ? sm.dualHorizon.speechAlertNoteEn || null
+                  : sm.dualHorizon.speechAlertNoteId || null,
+              isPricedIn: sm.dualHorizon.isPricedIn,
+              pricedInNote:
+                language === 'en'
+                  ? sm.dualHorizon.pricedInNoteEn || null
+                  : sm.dualHorizon.pricedInNoteId || null,
+              phase1Minute0to5:
+                language === 'en'
+                  ? sm.dualHorizon.phase1Minute0to5En
+                  : sm.dualHorizon.phase1Minute0to5Id,
+              phase2Minute15Plus:
+                language === 'en'
+                  ? sm.dualHorizon.phase2Minute15PlusEn
+                  : sm.dualHorizon.phase2Minute15PlusId,
+              spikeTriggerReasons:
+                language === 'en'
+                  ? sm.dualHorizon.spikeTriggerReasonsEn || []
+                  : sm.dualHorizon.spikeTriggerReasonsId || [],
+            }
+          : null,
+        threeSystemEffectiveBias: threeSys?.effectiveFundamentalBias || null,
+        threeSystemActiveSource: threeSys?.effectiveSourceSystem || null,
+        threeSystemState: threeSys
+          ? {
+              effectiveFundamentalBias: threeSys.effectiveFundamentalBias,
+              effectiveSourceSystem: threeSys.effectiveSourceSystem,
+              system1PreNews: {
+                phase: threeSys.system1PreNews.phase,
+                primaryTitle: threeSys.system1PreNews.primaryTitle,
+                releaseDateIso: threeSys.system1PreNews.releaseDateIso,
+                buyProbability: threeSys.system1PreNews.buyProbability,
+                sellProbability: threeSys.system1PreNews.sellProbability,
+                mixedProbability: threeSys.system1PreNews.mixedProbability,
+                dominantBias: threeSys.system1PreNews.dominantBias,
+                thesis: (language === 'en'
+                  ? threeSys.system1PreNews.thesisEn
+                  : threeSys.system1PreNews.thesisId
+                ).slice(0, 220),
+              },
+              system2PostNews: {
+                status: threeSys.system2PostNews.status,
+                primaryTitle: threeSys.system2PostNews.primaryTitle,
+                hasVerifiedActual: threeSys.system2PostNews.hasVerifiedActual,
+                actualSummary: threeSys.system2PostNews.actualSummary,
+                buyProbability: threeSys.system2PostNews.buyProbability,
+                sellProbability: threeSys.system2PostNews.sellProbability,
+                mixedProbability: threeSys.system2PostNews.mixedProbability,
+                dominantBias: threeSys.system2PostNews.dominantBias,
+                shiftVsPreNews: threeSys.system2PostNews.shiftVsPreNews,
+                summary: (language === 'en'
+                  ? threeSys.system2PostNews.summaryEn
+                  : threeSys.system2PostNews.summaryId
+                ).slice(0, 220),
+              },
+              system3LivePulse: {
+                status: threeSys.system3LivePulse.status,
+                buyProbability: threeSys.system3LivePulse.buyProbability,
+                sellProbability: threeSys.system3LivePulse.sellProbability,
+                mixedProbability: threeSys.system3LivePulse.mixedProbability,
+                dominantBias: threeSys.system3LivePulse.dominantBias,
+                speechAlertActive: threeSys.system3LivePulse.speechAlertActive,
+                topCatalystTitle: threeSys.system3LivePulse.topCatalystTitle,
+                topCatalystSource: threeSys.system3LivePulse.topCatalystSource,
+                topCatalystChannel: threeSys.system3LivePulse.topCatalystChannel,
+                summary: (language === 'en'
+                  ? threeSys.system3LivePulse.summaryEn
+                  : threeSys.system3LivePulse.summaryId
+                ).slice(0, 240),
+                tacticalOverlay: threeSys.system3LivePulse.tacticalOverlay
+                  ? {
+                      status: threeSys.system3LivePulse.tacticalOverlay.status,
+                      badge:
+                        language === 'en'
+                          ? threeSys.system3LivePulse.tacticalOverlay.badgeEn
+                          : threeSys.system3LivePulse.tacticalOverlay.badgeId,
+                      headline:
+                        language === 'en'
+                          ? threeSys.system3LivePulse.tacticalOverlay.headlineEn
+                          : threeSys.system3LivePulse.tacticalOverlay.headlineId,
+                    }
+                  : null,
+              },
+            }
+          : null,
+        officialMacroDigest: officialDigest
+          ? {
+              isAvailable: officialDigest.isAvailable,
+              updatedAt: officialDigest.updatedAt,
+              fomcStatement: officialDigest.fomcStatement
+                ? {
+                    title: officialDigest.fomcStatement.title,
+                    pubDate: officialDigest.fomcStatement.pubDate,
+                    rateAction: officialDigest.fomcStatement.rateAction,
+                    targetRangeText: officialDigest.fomcStatement.targetRangeText || null,
+                    voteSummary: officialDigest.fomcStatement.voteSummary || null,
+                    policyStance: officialDigest.fomcStatement.policyStance,
+                    summary: (language === 'en'
+                      ? officialDigest.fomcStatement.summaryEn
+                      : officialDigest.fomcStatement.summaryId
+                    ).slice(0, 280),
+                    keyExcerpts: (officialDigest.fomcStatement.keyExcerpts || []).slice(0, 3),
+                  }
+                : null,
+              fedSpeeches: (officialDigest.fedSpeeches || []).slice(0, 6).map((sp) => ({
+                title: sp.title,
+                pubDate: sp.pubDate,
+                source: sp.source,
+                summary: (sp.summary || '').slice(0, 200),
+              })),
+            }
+          : null,
         intermarketPulse: {
           dxy: macro.intermarketPulse?.dxy
             ? {
@@ -2083,12 +2306,13 @@ export function buildAgentDeskContext(
               }
             : null,
         },
-        topHeadlines: (macro.breakingNews || []).slice(0, 4).map((h) => ({
+        topHeadlines: prioritizedBreaking.slice(0, 4).map((h) => ({
           title: h.title,
-          sentiment: h.sentimentForGold,
-          channel: h.channelType,
+          sentiment: h.sentiment,
+          channel: h.channel,
           source: h.source,
         })),
+        breakingNews: prioritizedBreaking,
         recentArchivedActuals: recentActuals.map((a) => ({
           title: a.title,
           actual: a.actual,
@@ -2124,6 +2348,10 @@ export function buildAgentDeskContext(
                 bias: fundamental.horizons.weekly1W.bias,
                 bullishPct: fundamental.horizons.weekly1W.bullishProbability,
                 bearishPct: fundamental.horizons.weekly1W.bearishProbability,
+                headline:
+                  language === 'en'
+                    ? fundamental.horizons.weekly1W.headlineEn
+                    : fundamental.horizons.weekly1W.headlineId,
               }
             : null,
           monthly1M: fundamental.horizons?.monthly1M
@@ -2131,9 +2359,19 @@ export function buildAgentDeskContext(
                 bias: fundamental.horizons.monthly1M.bias,
                 bullishPct: fundamental.horizons.monthly1M.bullishProbability,
                 bearishPct: fundamental.horizons.monthly1M.bearishProbability,
+                headline:
+                  language === 'en'
+                    ? fundamental.horizons.monthly1M.headlineEn
+                    : fundamental.horizons.monthly1M.headlineId,
               }
             : null,
         },
+        topDrivers: (fundamental.drivers || []).slice(0, 6).map((d) => ({
+          id: d.id,
+          label: language === 'en' ? d.labelEn : d.labelId,
+          effect: d.effect,
+          metricText: d.metricText,
+        })),
         tacticalOverlayStatus: fundamental.tacticalOverlay?.status || 'NORMAL',
         tacticalOverlayHeadline:
           language === 'en'
@@ -2147,6 +2385,87 @@ export function buildAgentDeskContext(
           language === 'en'
             ? fundamental.narrative?.en?.sectionD_HorizonOutlookAndRisks || ''
             : fundamental.narrative?.id?.sectionD_HorizonOutlookAndRisks || '',
+      }
+    : null;
+
+  const fundamentalBtcCompact = fundamentalBtc
+    ? {
+        analyzedAt: fundamentalBtc.analyzedAt,
+        sourceMode: fundamentalBtc.sourceMode,
+        spotPrice: fundamentalBtc.evidenceSummary?.btcPrice ?? null,
+        spotChange24hPct: fundamentalBtc.evidenceSummary?.btcChange24hPct ?? null,
+        overallBias: fundamentalBtc.overallBias,
+        bullishProbability: fundamentalBtc.bullishProbability,
+        bearishProbability: fundamentalBtc.bearishProbability,
+        marketRegime: fundamentalBtc.marketRegime,
+        regime: language === 'en' ? fundamentalBtc.regimeLabelEn : fundamentalBtc.regimeLabelId,
+        horizons: {
+          daily1D: fundamentalBtc.horizons?.daily1D
+            ? {
+                bias: fundamentalBtc.horizons.daily1D.bias,
+                bullishPct: fundamentalBtc.horizons.daily1D.bullishProbability,
+                bearishPct: fundamentalBtc.horizons.daily1D.bearishProbability,
+                headline:
+                  language === 'en'
+                    ? fundamentalBtc.horizons.daily1D.headlineEn
+                    : fundamentalBtc.horizons.daily1D.headlineId,
+              }
+            : null,
+          weekly1W: fundamentalBtc.horizons?.weekly1W
+            ? {
+                bias: fundamentalBtc.horizons.weekly1W.bias,
+                bullishPct: fundamentalBtc.horizons.weekly1W.bullishProbability,
+                bearishPct: fundamentalBtc.horizons.weekly1W.bearishProbability,
+                headline:
+                  language === 'en'
+                    ? fundamentalBtc.horizons.weekly1W.headlineEn
+                    : fundamentalBtc.horizons.weekly1W.headlineId,
+              }
+            : null,
+          monthly1M: fundamentalBtc.horizons?.monthly1M
+            ? {
+                bias: fundamentalBtc.horizons.monthly1M.bias,
+                bullishPct: fundamentalBtc.horizons.monthly1M.bullishProbability,
+                bearishPct: fundamentalBtc.horizons.monthly1M.bearishProbability,
+                headline:
+                  language === 'en'
+                    ? fundamentalBtc.horizons.monthly1M.headlineEn
+                    : fundamentalBtc.horizons.monthly1M.headlineId,
+              }
+            : null,
+        },
+        evidenceSummary: {
+          fundingRatePct: fundamentalBtc.evidenceSummary?.fundingRatePct ?? null,
+          annualizedFundingPct: fundamentalBtc.evidenceSummary?.annualizedFundingPct ?? null,
+          openInterestBtc: fundamentalBtc.evidenceSummary?.openInterestBtc ?? null,
+          openInterestChange24hPct: fundamentalBtc.evidenceSummary?.openInterestChange24hPct ?? null,
+          longShortRatio: fundamentalBtc.evidenceSummary?.longShortRatio ?? null,
+          fearGreedValue: fundamentalBtc.evidenceSummary?.fearGreedValue ?? null,
+          fearGreedLabel: fundamentalBtc.evidenceSummary?.fearGreedLabel ?? null,
+          btcDominancePct: fundamentalBtc.evidenceSummary?.btcDominancePct ?? null,
+          ibitChangePct: fundamentalBtc.evidenceSummary?.ibitChangePct ?? null,
+          ibit5dChangePct: fundamentalBtc.evidenceSummary?.ibit5dChangePct ?? null,
+          qqqChangePct: fundamentalBtc.evidenceSummary?.qqqChangePct ?? null,
+          dxyPrice: fundamentalBtc.evidenceSummary?.dxyPrice ?? null,
+          us10yPrice: fundamentalBtc.evidenceSummary?.us10yPrice ?? null,
+          fedWatchDominant: fundamentalBtc.evidenceSummary?.fedWatchDominant ?? null,
+        },
+        topDrivers: (fundamentalBtc.drivers || []).slice(0, 6).map((d) => ({
+          id: d.id,
+          label: language === 'en' ? d.labelEn : d.labelId,
+          effect: d.effect,
+          metricText: d.metricText,
+        })),
+        heatmapVerdict: fundamentalBtc.heatmap?.verdict || null,
+        heatmapScore: fundamentalBtc.heatmap?.heatScore ?? null,
+        headlineSummary:
+          language === 'en'
+            ? fundamentalBtc.narrative?.en?.headlineSummary || ''
+            : fundamentalBtc.narrative?.id?.headlineSummary || '',
+        horizonOutlookAndRisks:
+          language === 'en'
+            ? fundamentalBtc.narrative?.en?.sectionD_HorizonOutlookAndRisks || ''
+            : fundamentalBtc.narrative?.id?.sectionD_HorizonOutlookAndRisks || '',
       }
     : null;
 
@@ -2180,6 +2499,14 @@ export function buildAgentDeskContext(
           source: xauQuote.source,
         }
       : null,
+    btcusd: fundamentalBtc?.evidenceSummary?.btcPrice
+      ? {
+          price: fundamentalBtc.evidenceSummary.btcPrice,
+          change24hPct: fundamentalBtc.evidenceSummary.btcChange24hPct ?? null,
+          analyzedAt: fundamentalBtc.analyzedAt,
+          source: 'fundamental_btc_cache',
+        }
+      : null,
     intermarket:
       macroCompact?.intermarketPulse ||
       (fundamental?.evidenceSummary?.dxyPrice
@@ -2192,13 +2519,27 @@ export function buildAgentDeskContext(
         : null),
   };
 
-  // 3. Dedicated Cycle & Confluence Snapshot (strictly separate from Trade News & Fundamental Gold!)
+  // 3. Dedicated Cycle & Confluence Snapshot (reads Cycle macroBias + Smart Heatmap + SMC)
   const astroCycle = calculateAstronacciCycle(nowDate);
   const seasonalityStats = computeMonthlySeasonalityStats(nowDate.getMonth(), xauQuote?.price ?? null);
   const sessionConfigWib = loadStoredSessionHoursWib();
   const activeSessionCode = getSessionWIB(Math.floor(nowDate.getTime() / 1000), sessionConfigWib);
+  const resolvedCycleMacroBias: 'BUY' | 'SELL' | 'MIXED' =
+    threeSys?.effectiveFundamentalBias && threeSys.effectiveFundamentalBias !== 'MIXED'
+      ? threeSys.effectiveFundamentalBias
+      : macro?.dominantBias === 'BUY' || macro?.dominantBias === 'SELL'
+      ? macro.dominantBias
+      : fundamental?.overallBias === 'BULLISH'
+      ? 'BUY'
+      : fundamental?.overallBias === 'BEARISH'
+      ? 'SELL'
+      : 'MIXED';
+  const smartHeatmapModel = fundamental ? buildXauSmartHeatmap(fundamental, macro) : null;
+
   const cycleConfluenceCompact = {
     moduleName: 'Cycle & Confluence (Siklus & Confluence)',
+    macroBias: resolvedCycleMacroBias,
+    macroBiasSource: threeSys?.effectiveSourceSystem || (macro ? 'TRADE_NEWS_DOMINANT' : 'FUNDAMENTAL_GOLD_FALLBACK'),
     activeTradingMode: loadStoredTradingConfluenceMode(),
     manualAmdOverride: loadStoredManualAmdOverride(),
     activeSessionWib: {
@@ -2225,6 +2566,19 @@ export function buildAgentDeskContext(
       liveMonthReturnPct: seasonalityStats.liveMomPct,
       overextensionDirection: seasonalityStats.overextensionDirection,
     },
+    smartHeatmap: smartHeatmapModel
+      ? {
+          verdict: smartHeatmapModel.verdict,
+          heatScore: smartHeatmapModel.heatScore,
+          bullishCount: smartHeatmapModel.bullishCount,
+          bearishCount: smartHeatmapModel.bearishCount,
+          neutralCount: smartHeatmapModel.neutralCount,
+          verdictTitle:
+            language === 'en' ? smartHeatmapModel.verdictTitleEn : smartHeatmapModel.verdictTitleId,
+          verdictSummary:
+            language === 'en' ? smartHeatmapModel.verdictSummaryEn : smartHeatmapModel.verdictSummaryId,
+        }
+      : null,
     latestSmcSignal: smcSignal,
   };
 
@@ -2259,9 +2613,12 @@ export function buildAgentDeskContext(
     tradeNewsBias: macroCompact?.dominantBias || null,
     tradeNewsMovementType: macroCompact?.dualHorizon?.movementType || null,
     fundamentalGoldBias: fundamentalCompact?.overallBias || null,
+    fundamentalBtcBias: fundamentalBtcCompact?.overallBias || null,
+    cycleMacroBias: cycleConfluenceCompact.macroBias,
     cycleActiveSession: cycleConfluenceCompact.activeSessionWib.label,
     cycleLunarPhase: cycleConfluenceCompact.astronacciCycle.lunarPhaseLabel,
     xauSpotPrice: xauQuote?.price ?? null,
+    btcSpotPrice: fundamentalBtcCompact?.spotPrice ?? null,
   };
 
   const context: Record<string, unknown> = {
@@ -2269,6 +2626,7 @@ export function buildAgentDeskContext(
       capturedAtUtc: nowDate.toISOString(),
       localClock,
       queryTopicScope,
+      activeDomains,
       isOfflineMode,
       isNavigatorOnline,
       currency: settings.currency,
@@ -2332,6 +2690,7 @@ export function buildAgentDeskContext(
     },
     macroNews: macroCompact,
     fundamentalGold: fundamentalCompact,
+    fundamentalBtc: fundamentalBtcCompact,
     cycleConfluence: cycleConfluenceCompact,
     cmeFedWatch: fedWatch
       ? {
@@ -2363,6 +2722,8 @@ export function buildAgentDeskContext(
       macroAnalyzedAt: macro?.analyzedAt || null,
       fundamentalBias: fundamental?.overallBias || null,
       fundamentalAnalyzedAt: fundamental?.analyzedAt || null,
+      fundamentalBtcBias: fundamentalBtc?.overallBias || null,
+      fundamentalBtcPrice: fundamentalBtc?.evidenceSummary?.btcPrice ?? null,
       polymarketCount: polymarket?.events?.length || 0,
       xauPrice: xauQuote?.price ?? null,
       xauSource: xauQuote?.source ?? null,
@@ -2408,76 +2769,225 @@ function extractClientNicknameRename(message: string): string | undefined {
   return cleanClientExtractedName(m[1]);
 }
 
-function classifyClientSyncNeed(message: string): {
-  intentKind: 'SMALL_TALK' | 'OUT_OF_SCOPE' | 'LIVE_PRICE_CHECK' | 'MARKET_OR_JOURNAL';
-  needsPrice: boolean;
-  needsMarket: boolean;
+function detectDomainsSingleText(text: string): {
+  domains: AgentDomainTag[];
+  asksPriceCheck: boolean;
+  asksBtc: boolean;
+  isGreetingOrRename: boolean;
 } {
-  const q = message.trim().toLowerCase();
-  const tradingKeywords =
-    /\b(xau|xauusd|gold|emas|dxy|yield|us10y|us02y|usoil|oil|forex|pair|market|pasar|chart|candle|harga|price|spot|news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|powell|polymarket|kalender|jadwal|pengumuman|rilis|cycle|confluence|smc|heatmap|spike|sweep|whipsaw|buy|sell|long|short|entry|exit|sl|tp|stoploss|takeprofit|jurnal|journal|trade|trading|posisi|open|planned|lot|risiko|risk|drawdown|dd|win\s?rate|profit|loss|rugi|equity|saldo|balance|akun|playbook|guardrail|psikologi|emosi|fomo|sesi|session|london|new york|asia|evaluasi|audit|rekap|grow|growth|pertumbuhan|selisih|persen|persentase|modal|compound|compounding|monte\s?carlo|simulasi|simulation|expectancy|profit\s?factor|r[\s-]?multiple|kalkulator|calculator|radar|ocr|scan|vela|backtest|replay|strategi|strategy|streak|komisi|commission|swap|pip|pips|kurang\s+paham|belum\s+paham|gak\s+paham|ga\s+paham|bingung|jelasin|jelaskan|maksud|maksudnya|simpel|sederhana|contoh)\b/i;
-  const hasTradingTopic = tradingKeywords.test(q);
+  const q = text.trim().toLowerCase();
+  if (!q) {
+    return { domains: [], asksPriceCheck: false, asksBtc: false, isGreetingOrRename: false };
+  }
 
   const hasPriceCue =
-    /\b(harga|price|spot|level|berapa|brp|skrg|sekarang|saat ini|di angka|dimana|di mana|running|update harga|cek harga)\b/i.test(
+    /\b(harga|price|spot|level\s+harga|berapa|brp|di\s+angka|running|update\s+harga|cek\s+harga)\b/i.test(
       q
     );
-  const hasAssetCue = /\b(xau|xauusd|gold|emas|dxy|us10y|us02y|usoil|oil|btc|eurusd)\b/i.test(q);
+  const hasBtcCue =
+    /\b(btc|btcusd|bitcoin|kripto|crypto|ibit|funding\s*rate|open\s*interest|fear\s*(?:&|and|n)?\s*greed|dominance|qqq|etf\s+btc)\b/i.test(
+      q
+    );
+  const hasGoldCue = /\b(xau|xauusd|gold|emas|dxy|us10y|us02y|usoil|oil|eurusd)\b/i.test(q);
   const asksDeepAnalysis =
-    /\b(kenapa|mengapa|analisis|analisa|fundamental|berita|news|jurnal|journal|spike|sweep|prediksi|arah|kemana|ke mana|buy|sell|entry|posisi|risiko|risk|drawdown|win\s?rate|fomc|cpi|nfp|jolts|ism|adp|evaluasi|audit|bagusnya|ambil|grow|growth|selisih|compound|monte\s?carlo|simulasi)\b/i.test(
+    /\b(kenapa|mengapa|analisis|analisa|fundamental|berita|news|jurnal|journal|spike|sweep|prediksi|arah|kemana|ke mana|buy|sell|bullish|bearish|entry|posisi|risiko|risk|drawdown|win\s?rate|fomc|cpi|ppi|nfp|jolts|ism|adp|claims|powell|warsh|waller|speech|pidato|evaluasi|audit|bagusnya|ambil|grow|growth|selisih|compound|monte\s?carlo|simulasi|cycle|siklus|confluence|astronacci|seasonality|smc|probabilitas|peluang|persen|kenaikan|penurunan|funding\s*rate|open\s*interest|fear\s*(?:&|and|n|dan)?\s*greed|ibit|etf|gld|dominance|real\s*yield|cot|cftc|polymarket|rezim|halving|sentimen|sentiment)\b/i.test(
       q
     );
 
-  if (hasPriceCue && hasAssetCue && !asksDeepAnalysis) {
-    return { intentKind: 'LIVE_PRICE_CHECK', needsPrice: true, needsMarket: false };
+  const asksPriceCheck = hasPriceCue && (hasGoldCue || hasBtcCue) && !asksDeepAnalysis;
+  if (asksPriceCheck) {
+    return {
+      domains: ['LIVE_PRICE'],
+      asksPriceCheck: true,
+      asksBtc: hasBtcCue,
+      isGreetingOrRename: false,
+    };
   }
 
-  const outOfScopeTopics =
-    /\b(cuaca|hujan|panas|mendung|suhu|bmkg|resep|masak|makanan|minuman|resto|nasi goreng|bola|skor|pertandingan|liga|timnas|film|anime|drakor|lagu|musik|artis|gosip|jodoh|pacar|zodiak|ramalan|tebak|pantun|puisi|game|mobile legends|pubg|ff|obat|sakit|dokter)\b/i;
-  if (!hasTradingTopic && outOfScopeTopics.test(q)) {
-    return { intentKind: 'OUT_OF_SCOPE', needsPrice: false, needsMarket: false };
+  const domains: AgentDomainTag[] = [];
+
+  const isNonFinancialNews =
+    /\b(berita\s+(?:bola|olahraga|sepakbola|artis|seleb|musik|film|game|cuaca|gempa|viral|kriminal|gosip)|kalender\s+(?:libur|cuti|hijriah|masehi|jawa))\b/i.test(
+      q
+    );
+
+  const hasTradeNewsCue =
+    !isNonFinancialNews &&
+    /\b(news|berita|kalender|jadwal\s+(?:news|rilis|ekonomi)|rilis\s+(?:data|news|malem|malam|hari\s+ini)|fomc|fed\s*(?:rate|speech|statement|speaker|powell|warsh|waller|jefferson|bowman|williams|cook|barkin|bostic|kashkari|goolsbee|daly|hammack|schmid)|powell|warsh|waller|pidato|speech|tab\s+speech|cpi|core\s+cpi|ppi|nfp|nonfarm|non-farm|payroll|pmi|ism|jolts|adp|jobless|claims|pce|gdp|retail\s+sales|durable\s+goods|michigan|consumer\s+confidence|spike|sweep|whipsaw|2[\s-]?arah|1[\s-]?arah|pra[\s-]?rilis|pre[\s-]?news|post[\s-]?news|live\s+pulse|probabilitas|fedwatch|cme|dxy|us02y|us10y|usoil|oil|ada\s+news|ga\s*ada\s+news|gak\s+ada\s+news)\b/i.test(
+      q
+    );
+
+  const hasExplicitFundamentalGoldCue =
+    /\b(fundamental\s*(?:gold|emas|xau)|fundamental\s+(?:harian|mingguan|bulanan)|bias\s+fundamental|bias\s+(?:1d|1w|1m)|1d\s*[\/, ]\s*1w|rezim\s+makro|real\s*yield|cot|cftc|gld|etf\s+emas|gold\s+etf|tactical\s+overlay|polymarket|jangka\s+(?:menengah|panjang)\s+(?:gold|emas|xau))\b/i.test(
+      q
+    );
+
+  const hasGeneralGoldDirectionWithoutNews =
+    !hasTradeNewsCue &&
+    /\b(bias\s+(?:gold|emas|xau)|(?:gold|emas|xau|xauusd)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini|minggu\s+ini|bulan\s+ini|bullish|bearish)|arah\s+(?:emas|gold|xau|market)|outlook\s+(?:emas|gold|xau)|sentimen\s+(?:emas|gold|xau))\b/i.test(
+      q
+    );
+
+  if (hasTradeNewsCue) {
+    domains.push('TRADE_NEWS');
+  }
+  if (hasExplicitFundamentalGoldCue || hasGeneralGoldDirectionWithoutNews) {
+    domains.push('FUNDAMENTAL_GOLD');
+  }
+  if (hasBtcCue) {
+    domains.push('FUNDAMENTAL_BTC');
   }
 
-  const smallTalkPatterns =
-    /^(halo|hai|hi|hello|hey|selamat pagi|selamat siang|selamat sore|selamat malam|pagi|siang|sore|malam|assalamualaikum|permisi|tes|test|testing|apa kabar|gm|gn|oke|ok|siap|makasih|terima kasih|thanks|thank you|sip|mantap|keren|good|nice|paham|noted|oh gitu|ohh|hmm|haha|wkwk|bro|bos)\b/i;
+  const hasCycleSmcCue =
+    /\b(cycle|siklus|confluence|astronacci|lunar|bulan\s+purnama|new\s+moon|full\s+moon|solar\s+cardinal|fib\s*time|fibonacci\s+time|seasonality|musiman|sesi\s+(?:wib|asia|london|ny|new\s*york)|amd\s*phase|smart\s+heatmap|heatmap|smc|smart\s+money|order\s*block|\bob\b|fvg|bsl|ssl|poi|sinyal\s+smc)\b/i.test(
+      q
+    );
+  if (hasCycleSmcCue) {
+    domains.push('CYCLE_SMC');
+  }
+
+  const hasExplicitJournalOrAppCue =
+    /\b(jurnal|journal|trade\s+(?:saya|ku|aku|kemarin|kemaren|hari\s+ini|tgl|tanggal|minggu|bulan|tadi|malam|barusan)|evaluasi\s+(?:trade|jurnal|akun)|audit\s+(?:trade|jurnal|eksekusi)|rekap|win\s?rate|profit\s?factor|drawdown|\bdd\b|equity|ekuitas|saldo|balance|akun\s+(?:saya|ku|trading)|lot\s+size|posisi\s+(?:saya|aktif|open|planned)|open\s+trade|planned\s+trade|hit\s*tp|hit\s*sl|manual\s*close|close\s*manual|realized\s*r|r[\s-]?multiple|disiplin|kebiasaan|bocor|mistake|emosi|checklist|playbook|guardrail|grow|growth|pertumbuhan|selisih\s+(?:growth|profit|persen)|compound|compounding|monte\s?carlo|simulasi\s+trade|kalkulator\s+(?:risiko|lot|compound)|ocr|scan\s+screenshot|vela|backtest|replay|menu|fitur|cara\s+(?:pakai|input|buka|gunakan|catat|cek|export)|pengaturan|settings)\b/i.test(
+      q
+    );
+
+  const hasStandalonePnLCue =
+    !hasTradeNewsCue &&
+    !hasExplicitFundamentalGoldCue &&
+    !hasBtcCue &&
+    !hasCycleSmcCue &&
+    (/\b(profit|loss|rugi|cuan|modal|risiko|risk|rr)\b/i.test(q) &&
+      /\b(saya|ku|aku|kemarin|kemaren|hari\s+ini|minggu|bulan|total|berapa|tgl|tanggal|posisi|trade)\b/i.test(
+        q
+      ));
+
+  if (hasExplicitJournalOrAppCue || hasStandalonePnLCue) {
+    domains.push('JOURNAL_APP');
+  }
+
+  // Soft catch: user mentions "gold/xau buy atau sell" with no news/fundamental/cycle/journal anchor -> route to Trade News + Fundamental Gold
+  if (
+    domains.length === 0 &&
+    /\b(xau|xauusd|gold|emas|market)\b/i.test(q) &&
+    /\b(buy|sell|long|short|bullish|bearish|bagusnya|ambil|entry|arah|prediksi)\b/i.test(q)
+  ) {
+    domains.push('TRADE_NEWS', 'FUNDAMENTAL_GOLD');
+  }
+
   const renamePattern =
     /\b(panggil\s+(?:kamu|lu|lo|anda)|namamu|mulai\s+sekarang.*panggil|ganti\s+nama|call\s+you|name\s+is)\b/i;
-
-  if (
-    !hasTradingTopic &&
+  const smallTalkPatterns =
+    /^(halo|hai|hi|hello|hey|selamat pagi|selamat siang|selamat sore|selamat malam|pagi|siang|sore|malam|assalamualaikum|permisi|tes|test|testing|apa kabar|gm|gn|oke|ok|siap|makasih|terima kasih|thanks|thank you|sip|mantap|keren|good|nice|paham|noted|oh gitu|ohh|hmm|haha|wkwk|bro|bos)\b/i;
+  const isGreetingOrRename =
+    domains.length === 0 &&
     (renamePattern.test(q) ||
       smallTalkPatterns.test(q) ||
       /\b(siapa kamu|siapa lu|lu siapa|kamu siapa|perkenalkan|kenalan|lagi apa|lg apa|bisa apa|tugasmu)\b/i.test(
         q
-      ))
-  ) {
-    return { intentKind: 'SMALL_TALK', needsPrice: false, needsMarket: false };
-  }
-
-  // Non-trading questions/banter (e.g. "kenal teddy ga wok", general questions without trading/app keywords)
-  // should NOT trigger market feeds or fall into MARKET_OR_JOURNAL!
-  if (!hasTradingTopic) {
-    return { intentKind: 'OUT_OF_SCOPE', needsPrice: false, needsMarket: false };
-  }
-
-  // Only run background market/news sync when the question genuinely asks about market outlook/news/live XAU —
-  // NOT when the user is analyzing their own journal trades (even if those trades are on XAU/gold/buy/sell)!
-  const explicitJournalCue =
-    /\b(jurnal|journal|trade\s+(?:saya|ku|aku|kemarin|kemaren|hari\s+ini|tgl|tanggal|minggu|bulan)|evaluasi\s+trade|rekap|total\s+(?:profit|loss|grow|growth|trade)|selisih|hit\s*tp|hit\s*sl|manual\s*close|rasio|r[\s-]?multiple|win\s?rate|profit\s?factor|drawdown|monte\s?carlo|compound|compounding|kalkulator|playbook|cara\s+pakai|cara\s+menggunakan|fitur|menu)\b/i.test(
-      q
-    );
-  const explicitMarketOutlookCue =
-    /\b(news|berita|makro|macro|fundamental|fomc|fed|fedwatch|cpi|ppi|nfp|pmi|jolts|adp|claims|jobless|kalender|jadwal|rilis|dxy|yield|us10y|us02y|oil|usoil|polymarket|cycle|siklus|confluence|astronacci|lunar|seasonality|smc|heatmap|spike|sweep|whipsaw|arah\s+(?:emas|gold|xau|market|pasar)|(?:emas|gold|xau)\s+(?:mau\s+)?(?:kemana|ke\s+mana|naik|turun|hari\s+ini)|market\s+hari\s+ini|harga\s+(?:emas|gold|xau)|spot|bullish|bearish)\b/i.test(
-      q
-    );
-  const asksMacroOrMarket =
-    explicitMarketOutlookCue &&
-    (!explicitJournalCue || /\b(news|berita|fundamental|fomc|cpi|nfp|jolts|ism|adp|claims|kalender|jadwal|cycle|siklus|confluence|arah|kemana|ke\s+mana)\b/i.test(q));
+      ));
 
   return {
+    domains: Array.from(new Set(domains)),
+    asksPriceCheck: false,
+    asksBtc: hasBtcCue,
+    isGreetingOrRename,
+  };
+}
+
+export function classifyAgentDomains(
+  message: string,
+  history: Array<{ role: string; content: string }> = []
+): {
+  activeDomains: AgentDomainTag[];
+  intentKind: 'SMALL_TALK' | 'LIVE_PRICE_CHECK' | 'MARKET_OR_JOURNAL';
+  needsPrice: boolean;
+  needsMarket: boolean;
+  asksBtc: boolean;
+  isGreetingOrRename: boolean;
+} {
+  const current = detectDomainsSingleText(message);
+  if (current.asksPriceCheck) {
+    return {
+      activeDomains: ['LIVE_PRICE'],
+      intentKind: 'LIVE_PRICE_CHECK',
+      needsPrice: true,
+      needsMarket: current.asksBtc,
+      asksBtc: current.asksBtc,
+      isGreetingOrRename: false,
+    };
+  }
+
+  let domains = current.domains;
+  const q = message.trim().toLowerCase();
+
+  // Multi-turn context inheritance for short follow-up questions ("terus speechnya?", "berapa persen?", "kok bisa?")
+  const looksLikeFollowUp =
+    domains.length === 0 &&
+    !current.isGreetingOrRename &&
+    q.length <= 100 &&
+    /\b(terus|trus|lalu|nah|lanjut|maksudnya|kok\s+bisa|kenapa|mengapa|detailnya|berapa|persen|probabilitasnya|speechnya|warsh|powell|waller|spike|sweep|yang\s+tadi|yang\s+kemarin|balik\s+lagi|contohnya|simpelnya|jelasin|jelaskan|bingung|kurang\s+paham|kalau\s+gitu|efeknya|ngaruhnya|pengaruhnya|bagusnya\s+gimana|kesimpulannya)\b/i.test(
+      q
+    );
+
+  if (looksLikeFollowUp && Array.isArray(history) && history.length > 0) {
+    for (let i = history.length - 1; i >= Math.max(0, history.length - 4); i -= 1) {
+      const turn = history[i];
+      if (!turn || typeof turn.content !== 'string') continue;
+      const past = detectDomainsSingleText(turn.content);
+      if (past.domains.length > 0) {
+        domains = past.domains;
+        break;
+      }
+    }
+  }
+
+  if (domains.length === 0) {
+    return {
+      activeDomains: ['CASUAL_GENERAL'],
+      intentKind: 'SMALL_TALK',
+      needsPrice: false,
+      needsMarket: false,
+      asksBtc: false,
+      isGreetingOrRename: current.isGreetingOrRename,
+    };
+  }
+
+  const needsMarket = domains.some(
+    (d) => d === 'TRADE_NEWS' || d === 'FUNDAMENTAL_GOLD' || d === 'FUNDAMENTAL_BTC' || d === 'CYCLE_SMC'
+  );
+  const needsPrice = domains.some(
+    (d) => d === 'TRADE_NEWS' || d === 'FUNDAMENTAL_GOLD' || d === 'CYCLE_SMC'
+  );
+
+  return {
+    activeDomains: domains,
     intentKind: 'MARKET_OR_JOURNAL',
-    needsPrice: asksMacroOrMarket,
-    needsMarket: asksMacroOrMarket,
+    needsPrice,
+    needsMarket,
+    asksBtc: domains.includes('FUNDAMENTAL_BTC'),
+    isGreetingOrRename: false,
+  };
+}
+
+function classifyClientSyncNeed(
+  message: string,
+  history: Array<{ role: string; content: string }> = []
+): {
+  intentKind: 'SMALL_TALK' | 'OUT_OF_SCOPE' | 'LIVE_PRICE_CHECK' | 'MARKET_OR_JOURNAL';
+  needsPrice: boolean;
+  needsMarket: boolean;
+  activeDomains: AgentDomainTag[];
+  asksBtc: boolean;
+  isGreetingOrRename: boolean;
+} {
+  const res = classifyAgentDomains(message, history);
+  return {
+    intentKind: res.intentKind,
+    needsPrice: res.needsPrice,
+    needsMarket: res.needsMarket,
+    activeDomains: res.activeDomains,
+    asksBtc: res.asksBtc,
+    isGreetingOrRename: res.isGreetingOrRename,
   };
 }
 
@@ -2503,22 +3013,21 @@ function buildFirstPersonUnavailableReply(params: {
   persona: AgentChatPersona;
   agentName: string;
   startedAt: number;
+  routeType?: AgentDeskMessage['routeType'];
 }): Omit<AgentDeskMessage, 'id' | 'role' | 'createdAt'> {
   const isEn = params.language === 'en';
   const content = isEn
     ? params.persona === 'concise'
-      ? `Sorry, I'm unable to provide the answer you're looking for right now. Please ask again in a moment.`
-      : `Sorry, I can't give you the answer you're looking for right now. Please try asking again in a little while.`
+      ? `Sorry, I couldn't connect to live AI right now. Please try sending again in a moment.`
+      : `Sorry, I couldn't reach live AI for that message right now — please resend in a moment.`
     : params.persona === 'concise'
-    ? `Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau. Coba tanyakan lagi sebentar lagi.`
-    : params.persona === 'mentor'
-    ? `Maaf, untuk saat ini saya belum bisa memberikan jawaban yang Anda mau. Silakan coba tanyakan lagi beberapa saat lagi ya.`
-    : `Maaf, saat ini saya belum bisa memberikan jawaban yang Anda mau. Coba kirim ulang atau tanya lagi sebentar lagi ya.`;
+    ? `Maaf, koneksi AI sedang terputus sebentar. Coba kirim ulang lagi ya.`
+    : `Maaf, barusan belum sempat tersambung ke server AI untuk membalas obrolan itu. Coba kirim ulang sebentar lagi ya!`;
 
   return {
     content,
     mode: 'OFFLINE_LOCAL',
-    routeType: 'FULL_OFFICE',
+    routeType: params.routeType || 'FULL_OFFICE',
     actionCard: {
       directionClarity: 'INFO_ONLY',
       directionLabel: params.agentName,
@@ -2534,7 +3043,7 @@ function buildFirstPersonUnavailableReply(params: {
 
 /**
  * Natural Human-Tone Local Fallback Engine when Offline Mode is explicitly enabled or no internet,
- * and first-person ownership response when cloud orchestration cannot complete a request.
+ * and intelligent domain-aware fallback using synced local snapshots if cloud providers time out.
  */
 export function buildOfflineAgentDeskReply(params: {
   message: string;
@@ -2544,26 +3053,18 @@ export function buildOfflineAgentDeskReply(params: {
   agentName?: string;
   persona?: AgentChatPersona;
   isCloudFallback?: boolean;
+  history?: Array<{ role: string; content: string }>;
 }): Omit<AgentDeskMessage, 'id' | 'role' | 'createdAt'> {
   const startedAt = Date.now();
   const isEn = params.language === 'en';
   const persona: AgentChatPersona = params.persona || 'casual';
   const detectedRename = extractClientNicknameRename(params.message);
   const effectiveName = detectedRename || params.agentName || 'Head Desk';
-  const syncNeed = classifyClientSyncNeed(params.message);
+  const syncNeed = classifyClientSyncNeed(params.message, params.history || []);
+  const domains = syncNeed.activeDomains;
 
-  // If online cloud orchestration could not produce an answer, take first-person ownership cleanly
-  // without ever saying "AI sedang sibuk", shifting blame to servers/keys, or dumping unrelated data.
-  if (params.isCloudFallback && !detectedRename && syncNeed.intentKind !== 'LIVE_PRICE_CHECK') {
-    return buildFirstPersonUnavailableReply({
-      language: params.language,
-      persona,
-      agentName: effectiveName,
-      startedAt,
-    });
-  }
-
-  // Path 1: Small talk offline (ZERO market dump!)
+  // Path 1: Casual/Small talk — greetings & renames always get a warm response even on cloud fallback!
+  // Complex open-ended casual/general questions only show unavailability notice when cloud fallback fails.
   if (syncNeed.intentKind === 'SMALL_TALK') {
     if (detectedRename) {
       addAgentMemoryNotes([
@@ -2573,17 +3074,31 @@ export function buildOfflineAgentDeskReply(params: {
         },
       ]);
     }
+    if (params.isCloudFallback && !syncNeed.isGreetingOrRename && !detectedRename) {
+      return buildFirstPersonUnavailableReply({
+        language: params.language,
+        persona,
+        agentName: effectiveName,
+        startedAt,
+        routeType: 'SMALL_TALK',
+      });
+    }
+
     const content = detectedRename
       ? isEn
-        ? `Got it — call me ${detectedRename} from now on. Whenever you want to check XAU/USD or your journal, just ping me.`
+        ? `Got it — call me ${detectedRename} from now on. Whenever you want to check XAU/USD, Trade News, BTC, or your journal, just ping me.`
         : persona === 'concise'
         ? `Oke, panggil saja ${detectedRename}. Ada yang mau dicek dari market atau jurnal?`
-        : `Sip, mulai sekarang panggil aku ${detectedRename} aja ya! Kalau nanti mau cek harga emas, berita makro, atau catatan jurnal, tinggal ngobrol aja.`
+        : `Sip, mulai sekarang panggil aku ${detectedRename} aja ya! Kalau nanti mau cek berita FOMC, emas, BTC, atau catatan jurnal, tinggal ngobrol aja.`
+      : syncNeed.isGreetingOrRename
+      ? isEn
+        ? `Hey! ${effectiveName} here. What would you like to check today — Trade News, Gold, BTC, or your journal?`
+        : persona === 'concise'
+        ? `Halo, ${effectiveName} di sini. Mau cek Trade News, Fundamental, Siklus, atau Jurnal?`
+        : `Halo! ${effectiveName} di sini. Santai aja, ada yang mau dicek hari ini?`
       : isEn
-      ? `Hey! ${effectiveName} here. What would you like to check on XAU/USD or your journal today?`
-      : persona === 'concise'
-      ? `Halo, ${effectiveName} di sini. Mau cek XAU/USD, berita, atau jurnal?`
-      : `Halo! ${effectiveName} di sini. Santai aja, ada yang mau dicek hari ini?`;
+      ? `Right now I'm running in offline local mode, so I can't chat freely outside saved app data yet. Ask me anything about your journal, Trade News, Fundamental Gold/BTC, or Cycle anytime!`
+      : `Saat ini aku lagi di mode lokal offline, jadi obrolan umum di luar data app agak terbatas. Tapi kalau mau tanya isi jurnal, Trade News/FOMC, Fundamental Emas/BTC, atau Siklus, langsung gas aja!`;
 
     return {
       content,
@@ -2597,28 +3112,33 @@ export function buildOfflineAgentDeskReply(params: {
     };
   }
 
-  // Path 2: Unknown / Casual general topic offline — admit honestly without dumping market or journal data!
-  if (syncNeed.intentKind === 'OUT_OF_SCOPE') {
-    return {
-      content: isEn
-        ? `Honestly, I don't know about that — it's not in my notes or memory.`
-        : `Jujur aku nggak tahu soal itu, belum ada di catatan atau ingatanku nih.`,
-      mode: 'OFFLINE_LOCAL',
-      routeType: 'OUT_OF_SCOPE',
-      workflowTrace: [],
-      revisionTriggered: false,
-      activeProviders: [],
-      totalLatencyMs: Math.max(1, Date.now() - startedAt),
-    };
-  }
-
   const { context } = buildAgentDeskContext(params.trades, params.settings, params.language, {
     message: params.message,
+    history: params.history,
   });
   const liveQuote = (context.liveMarketQuote as any)?.xauusd || null;
+  const liveBtcQuote = (context.liveMarketQuote as any)?.btcusd || null;
 
-  // Path 3: Live price check (concise, warm, human — ZERO news/fundamental dump!)
+  // Path 2: Live price check (XAU/USD or BTC/USD)
   if (syncNeed.intentKind === 'LIVE_PRICE_CHECK') {
+    if (syncNeed.asksBtc && liveBtcQuote) {
+      const chg =
+        typeof liveBtcQuote.change24hPct === 'number'
+          ? ` (${liveBtcQuote.change24hPct >= 0 ? '+' : ''}${liveBtcQuote.change24hPct.toFixed(2)}% 24j)`
+          : '';
+      return {
+        content: isEn
+          ? `Latest cached BTC/USD spot from your Fundamental BTC snapshot is **$${Number(liveBtcQuote.price).toLocaleString()}**${chg}.`
+          : `Harga BTC/USD terakhir yang tersimpan di data Fundamental BTC ada di sekitar **$${Number(liveBtcQuote.price).toLocaleString()}**${chg}.`,
+        mode: 'OFFLINE_LOCAL',
+        routeType: 'LIVE_PRICE_CHECK',
+        workflowTrace: [],
+        revisionTriggered: false,
+        activeProviders: [],
+        totalLatencyMs: Math.max(1, Date.now() - startedAt),
+      };
+    }
+
     const timeStr = formatReadableQuoteTime(liveQuote?.fetchedAt || liveQuote?.barTimeIso);
     const srcLabel = formatPriceSourceLabel(liveQuote?.source);
     const changeStr =
@@ -2661,11 +3181,13 @@ export function buildOfflineAgentDeskReply(params: {
     };
   }
 
-  // Path 4: Plain-language human summary for Market / Journal (NO raw technical dump!)
+  // Path 3: Domain-Isolated Local Summary (Trade News / Fundamental Gold / Fundamental BTC / Cycle / Offline Journal)
   const journal = (context.journal as any) || {};
   const jSum = journal.summary || {};
   const macro = (context.macroNews as any) || null;
   const fund = (context.fundamentalGold as any) || null;
+  const fundBtc = (context.fundamentalBtc as any) || null;
+  const cycle = (context.cycleConfluence as any) || null;
   const sym = params.settings.currencySymbol || '$';
 
   const q = params.message.toLowerCase();
@@ -2674,22 +3196,14 @@ export function buildOfflineAgentDeskReply(params: {
   const asksGrowthDelta =
     /\b(grow|growth|pertumbuhan|selisih|beda|perbandingan)\b/i.test(q) &&
     !/\b(news|berita|fomc|cpi|nfp|dxy|harga|price|spot)\b/i.test(q);
-  const explicitMarketNewsCue =
-    /\b(news|berita|makro|macro|fundamental|spike|sweep|arah|fomc|cpi|nfp|jolts|ism|adp|claims|jobless|kalender|jadwal|dxy|bearish|bullish|market|pasar|kemana|ke mana|cycle|siklus|confluence|astronacci|seasonality|smc)\b/i.test(
-      q
-    );
-  const asksJournal =
-    asksGrowthDelta ||
-    /\b(jurnal|journal|trade|win|profit|loss|rugi|drawdown|lot|risiko|risk|posisi|open|planned|evaluasi|kesalahan|sesi|equity|saldo|grow|growth|selisih|persen|strategi|hit\s*tp|hit\s*sl|manual|rasio|rr|disiplin)\b/i.test(
-      q
-    ) ||
-    (!explicitMarketNewsCue && /\b(kemarin|kemaren|tgl|tanggal)\b/i.test(q));
-  const asksMacro =
-    explicitMarketNewsCue ||
-    (/\b(gold|emas|xau|xauusd|buy|sell|ambil)\b/i.test(q) && !asksJournal);
 
-  // Instant accurate local answers for App Concepts (Monte Carlo / Compounding) when truly offline
-  if (asksMonteCarlo && !asksMacro) {
+  const wantsNews = domains.includes('TRADE_NEWS');
+  const wantsGoldFund = domains.includes('FUNDAMENTAL_GOLD');
+  const wantsBtcFund = domains.includes('FUNDAMENTAL_BTC');
+  const wantsCycle = domains.includes('CYCLE_SMC');
+  const wantsJournal = domains.includes('JOURNAL_APP') || asksGrowthDelta;
+
+  if (asksMonteCarlo && !wantsNews && !wantsGoldFund && !wantsBtcFund) {
     const simpleMode = /\b(kurang\s+paham|bingung|simpel|sederhana|contoh)\b/i.test(q);
     const mcReply = isEn
       ? simpleMode
@@ -2697,7 +3211,7 @@ export function buildOfflineAgentDeskReply(params: {
         : `**Monte Carlo Simulation** in TradeVault's Risk & Simulation tab runs 1,000–10,000 randomized trade sequences using your Win Rate, Risk-Reward, and Risk %. It reveals your Median outcome (P50), Best Case (P95), Worst Case (P5), Profit Probability, and Average Max Drawdown so you know if your account can survive unlucky losing streaks.`
       : simpleMode
       ? `Bayangin **Monte Carlo** kayak uji coba lempar koin ribuan kali dengan urutan acak. Misalnya strategimu punya Win Rate 60%, kan tetap mungkin tuh apes kena kalah 4x beruntun dulu baru menang. Nah, Monte Carlo mengacak urutan menang-kalahmu sampai 1.000–10.000 skenario supaya kamu tahu: kalau lagi hoki (P95) jadi berapa, kalau standar (P50) berapa, dan kalau lagi apes banget (P5) akunmu masih kuat nahan drawdown atau nggak.`
-      : `**Simulasi Monte Carlo** di menu Risiko & Simulasi TradeVault itu alat "uji stres" strategi kamu dengan mengacak urutan menang-kalah sebanyak 1.000 sampai 10.000 kali berdasarkan Win Rate, RR, dan Risiko %. Hasilnya nunjukin saldo tengah yang paling realistis (**Median P50**), skenario terbaik (**P95**), skenario terburuk saat kena losing streak (**P5**), peluang profit, dan rata-rata Max Drawdown. Kalau masih terasa ribet, bilang aja ya — nanti aku jelasin pakai analogi yang lebih simpel lagi!`;
+      : `**Simulasi Monte Carlo** di menu Risiko & Simulasi TradeVault itu alat "uji stres" strategi kamu dengan mengacak urutan menang-kalah sebanyak 1.000 sampai 10.000 kali berdasarkan Win Rate, RR, dan Risiko %. Hasilnya nunjukin saldo tengah yang paling realistis (**Median P50**), skenario terbaik (**P95**), skenario terburuk saat kena losing streak (**P5**), peluang profit, dan rata-rata Max Drawdown.`;
 
     return {
       content: mcReply,
@@ -2710,10 +3224,10 @@ export function buildOfflineAgentDeskReply(params: {
     };
   }
 
-  if (asksCompounding && !asksMacro) {
+  if (asksCompounding && !wantsNews && !wantsGoldFund && !wantsBtcFund) {
     const compReply = isEn
       ? `In TradeVault's **Compounding Calculator**, there are two modes: **Compounding** (profits stay in your balance so each period's % grows on a larger equity: \`Final = Capital × (1 + r)^n\`) and **Fixed / Withdrawn** (you withdraw profits each period, so profit stays flat based on initial capital). Tell me your starting capital, % target per period, and number of days/periods if you want me to calculate a scenario!`
-      : `Di fitur **Kalkulator Compounding** TradeVault ada 2 mode: **Compounding (Gulung Modal)** di mana profit dibiarkan di akun sehingga target % berikutnya dihitung dari saldo yang makin besar (\`Modal × (1 + r)^n\`), dan **Profit Tetap / Ditarik** di mana profit tiap periode ditarik keluar sehingga pertumbuhan selalu dihitung dari modal awal. Kalau mau aku hitungkan skenario modal + % per hari + jumlah harinya, sebutin aja angkanya ya!`;
+      : `Di fitur **Kalkulator Compounding** TradeVault ada 2 mode: **Compounding (Gulung Modal)** di mana profit dibiarkan di akun sehingga target % berikutnya dihitung dari saldo yang makin besar (\`Modal × (1 + r)^n\`), dan **Profit Tetap / Ditarik** di mana profit tiap periode ditarik keluar sehingga pertumbuhan selalu dihitung dari modal awal. Sebutin modal + % per hari + jumlah harinya kalau mau aku hitungkan!`;
     return {
       content: compReply,
       mode: 'OFFLINE_LOCAL',
@@ -2726,7 +3240,6 @@ export function buildOfflineAgentDeskReply(params: {
   }
 
   const paragraphs: string[] = [];
-
   let directionClarity: AgentDeskActionCardClient['directionClarity'] = 'INFO_ONLY';
   let directionLabel = effectiveName;
   let spikeWarning = '-';
@@ -2738,13 +3251,7 @@ export function buildOfflineAgentDeskReply(params: {
     ? `Equity ${sym}${jSum.currentEquity ?? 0} · Standard risk ${params.settings.defaultRiskPercent}%/trade.`
     : `Ekuitas ${sym}${jSum.currentEquity ?? 0} · Risiko standar ${params.settings.defaultRiskPercent}%/trade.`;
 
-  if (asksMacro) {
-    const spotNote = liveQuote
-      ? isEn
-        ? `XAU/USD is currently around **$${liveQuote.price}**. `
-        : `Saat ini XAU/USD ada di sekitar **$${liveQuote.price}**. `
-      : '';
-
+  if (wantsNews) {
     if (macro) {
       const todayEvList: any[] = Array.isArray(macro.todayEvents) ? macro.todayEvents : [];
       if (todayEvList.length > 0) {
@@ -2756,10 +3263,11 @@ export function buildOfflineAgentDeskReply(params: {
         });
         paragraphs.push(
           isEn
-            ? `Today's USD macro schedule (${macro.todayDateKey}):\n${lines.join('\n')}`
-            : `Jadwal rilis USD hari ini (${macro.todayDateKey}):\n${lines.join('\n')}`
+            ? `**Trade News · Today's USD Schedule (${macro.todayDateKey})**:\n${lines.join('\n')}`
+            : `**Berita Trading · Jadwal USD Hari Ini (${macro.todayDateKey})**:\n${lines.join('\n')}`
         );
       }
+
       const bias = macro.dominantBias;
       const dh = macro.dualHorizon;
       directionClarity = bias === 'BUY' ? 'BUY' : bias === 'SELL' ? 'SELL' : 'WAIT_MIXED';
@@ -2774,70 +3282,122 @@ export function buildOfflineAgentDeskReply(params: {
             : 'Condong SELL'
           : isEn
           ? 'Wait / Mixed'
-          : 'Tunggu / 2 Arah';
+          : 'Tunggu / Mixed';
 
-      const biasSentence =
-        bias === 'SELL'
-          ? isEn
-            ? `From your latest Trade News snapshot, gold leans **downward (SELL)** (Sell ${macro.sellProbability ?? '-'}% vs Buy ${macro.buyProbability ?? '-'}%).`
-            : `Dari data berita terakhir, emas lagi condong **turun (SELL)** (peluang Sell ${macro.sellProbability ?? '-'}% vs Buy ${macro.buyProbability ?? '-'}%).`
-          : bias === 'BUY'
-          ? isEn
-            ? `From your latest Trade News snapshot, gold leans **upward (BUY)** (Buy ${macro.buyProbability ?? '-'}% vs Sell ${macro.sellProbability ?? '-'}%).`
-            : `Dari data berita terakhir, emas lagi condong **naik (BUY)** (peluang Buy ${macro.buyProbability ?? '-'}% vs Sell ${macro.sellProbability ?? '-'}%).`
-          : isEn
-          ? `News sentiment is currently **mixed**, so waiting for cleaner confirmation is safer.`
-          : `Sentimen beritanya lagi **campuran (belum satu arah)**, jadi lebih aman tunggu konfirmasi yang jelas dulu.`;
+      const probText = `Buy **${macro.buyProbability ?? '-'}%** · Sell **${macro.sellProbability ?? '-'}%** · Mixed **${macro.mixedProbability ?? '-'}%**`;
+      const threeSys = macro.threeSystemState;
+      const liveSys = threeSys?.system3LivePulse;
 
-      let spikeSentence = '';
+      let speechNote = '';
+      const speechItems = [
+        ...(Array.isArray(macro.breakingNews)
+          ? macro.breakingNews.filter((b: any) => b.channel === 'FED_SPEECH')
+          : []),
+        ...((macro.officialMacroDigest?.fedSpeeches || []).map((s: any) => ({
+          title: s.title,
+          evaluation: s.summary,
+          sentiment: liveSys?.dominantBias || macro.threeSystemEffectiveBias || 'MIXED',
+        }))),
+      ];
+      if (speechItems.length > 0) {
+        const topSp = speechItems[0];
+        speechNote = isEn
+          ? `\n- **Tab Speech / Fed**: **${topSp.title}** (Live Pulse bias: **${liveSys?.dominantBias || macro.threeSystemEffectiveBias || bias}**)${topSp.evaluation ? ` — ${topSp.evaluation}` : ''}`
+          : `\n- **Tab Speech / Fed**: **${topSp.title}** (Arah Live Pulse: **${liveSys?.dominantBias || macro.threeSystemEffectiveBias || bias}**)${topSp.evaluation ? ` — ${topSp.evaluation}` : ''}`;
+      }
+
+      let spikeNote = '';
       if (dh) {
         const isTwoWay = dh.movementType === 'TWO_WAY_SWEEP_FIRST';
         spikeWarning = isTwoWay
           ? isEn
             ? '2-Way Sweep First risk at release'
-            : 'Rawan sapuan 2 arah di menit awal rilis'
+            : 'Rawan sapuan 2 arah (Sweep First) di menit awal'
           : isEn
           ? '1-Way direct impulse pattern'
           : 'Pola dorongan 1 arah';
-
-        if (isTwoWay) {
-          spikeSentence = isEn
-            ? ` Heads up though — it shows a **2-way sweep** pattern, meaning price can fake out first in the opening 5 minutes before following the real move after minute 15.`
-            : ` Tapi hati-hati ya, polanya rawan **gerak 2 arah / tipuan dulu** di 5 menit awal rilis, baru arah aslinya kelihatan lebih jelas setelah menit ke-15.`;
-        } else if (dh.initialCatalystBias === 'SELL') {
-          spikeSentence = isEn
-            ? ` Initial catalyst points to a sharp drop first (not a blind buy dip).`
-            : ` Katalis awalnya juga cenderung bikin harga nyentak turun dulu, jadi jangan asal lawan arah.`;
-        } else if (dh.initialCatalystBias === 'BUY') {
-          spikeSentence = isEn
-            ? ` Initial catalyst favors an upward push.`
-            : ` Katalis awalnya cenderung mendorong harga naik duluan.`;
-        }
+        spikeNote = isEn
+          ? `\n- **Spike / Movement**: **${dh.movementBadge}** (${dh.phase1Minute0to5} → ${dh.phase2Minute15Plus})`
+          : `\n- **Pola Spike**: **${dh.movementBadge}** (${dh.phase1Minute0to5} → ${dh.phase2Minute15Plus})`;
       }
 
-      const fundSentence = fund
-        ? isEn
-          ? ` Bigger-picture Fundamental Gold is **${fund.overallBias}** (1D ${fund.horizons?.daily1D?.bias || '-'}, 1W ${fund.horizons?.weekly1W?.bias || '-'}).`
-          : ` Dari sisi Fundamental Emas, gambaran besarnya juga masih **${fund.overallBias}** (harian ${fund.horizons?.daily1D?.bias || '-'}, mingguan ${fund.horizons?.weekly1W?.bias || '-'}).`
-        : '';
-
-      paragraphs.push(`${spotNote}${biasSentence}${spikeSentence}${fundSentence}`);
-    } else if (fund) {
       paragraphs.push(
         isEn
-          ? `${spotNote}Fundamental Gold currently reads **${fund.overallBias}** (1D ${fund.horizons?.daily1D?.bias || '-'}, 1W ${fund.horizons?.weekly1W?.bias || '-'}).`
-          : `${spotNote}Untuk Fundamental Emas saat ini kecenderungannya **${fund.overallBias}** (harian ${fund.horizons?.daily1D?.bias || '-'}, mingguan ${fund.horizons?.weekly1W?.bias || '-'}).`
+          ? `**Trade News Direction**: Dominant bias **${bias}** (${probText}).${spikeNote}${speechNote}`
+          : `**Arah Trade News**: Bias dominan **${bias}** (${probText}).${spikeNote}${speechNote}`
       );
     } else {
       paragraphs.push(
         isEn
-          ? `${spotNote}There isn't a cached Trade News snapshot on this device yet — open Trade News once while online so I can keep it updated for you.`
-          : `${spotNote}Belum ada data berita terbaru yang tersimpan di perangkat ini. Coba buka menu Berita Trading sekali saat online biar aku bisa baca konteks lengkapnya ya.`
+          ? `No cached Trade News snapshot is stored on this device yet. Open the **Trade News** tab once while online so I can read today's FOMC, probabilities, and Tab Speech data.`
+          : `Belum ada data **Berita Trading** tersimpan di perangkat. Buka menu Berita Trading sekali saat online biar aku bisa baca data FOMC, probabilitas, dan Tab Speech terbarunya ya.`
       );
     }
   }
 
-  if (asksJournal) {
+  if (wantsGoldFund) {
+    if (fund) {
+      const h1d = fund.horizons?.daily1D;
+      const h1w = fund.horizons?.weekly1W;
+      const h1m = fund.horizons?.monthly1M;
+      paragraphs.push(
+        isEn
+          ? `**Fundamental Gold (${fund.overallBias})**: Bullish **${fund.bullishProbability}%** vs Bearish **${fund.bearishProbability}%** · Regime: *${fund.regime}*.\n- 1D: **${h1d?.bias || '-'}** (${h1d?.bullishPct ?? '-'}%) · 1W: **${h1w?.bias || '-'}** (${h1w?.bullishPct ?? '-'}%) · 1M: **${h1m?.bias || '-'}** (${h1m?.bullishPct ?? '-'}%)${fund.tacticalOverlayStatus && fund.tacticalOverlayStatus !== 'NORMAL' ? `\n- Tactical Overlay: ${fund.tacticalOverlayHeadline}` : ''}`
+          : `**Fundamental Emas (${fund.overallBias})**: Bullish **${fund.bullishProbability}%** vs Bearish **${fund.bearishProbability}%** · Rezim: *${fund.regime}*.\n- Harian (1D): **${h1d?.bias || '-'}** (${h1d?.bullishPct ?? '-'}%) · Mingguan (1W): **${h1w?.bias || '-'}** (${h1w?.bullishPct ?? '-'}%) · Bulanan (1M): **${h1m?.bias || '-'}** (${h1m?.bullishPct ?? '-'}%)${fund.tacticalOverlayStatus && fund.tacticalOverlayStatus !== 'NORMAL' ? `\n- Tactical Overlay: ${fund.tacticalOverlayHeadline}` : ''}`
+      );
+    } else {
+      paragraphs.push(
+        isEn
+          ? `No cached **Fundamental Gold** snapshot on this device yet — open Fundamental Gold once while online to sync it.`
+          : `Belum ada data **Fundamental Emas** tersimpan di perangkat — buka tab Fundamental Emas sekali saat online ya.`
+      );
+    }
+  }
+
+  if (wantsBtcFund) {
+    if (fundBtc) {
+      const ev = fundBtc.evidenceSummary || {};
+      const h1d = fundBtc.horizons?.daily1D;
+      const h1w = fundBtc.horizons?.weekly1W;
+      const h1m = fundBtc.horizons?.monthly1M;
+      const spotTxt = fundBtc.spotPrice ? `$${Number(fundBtc.spotPrice).toLocaleString()}` : '-';
+      const chgTxt =
+        typeof fundBtc.spotChange24hPct === 'number'
+          ? ` (${fundBtc.spotChange24hPct >= 0 ? '+' : ''}${fundBtc.spotChange24hPct.toFixed(2)}% 24j)`
+          : '';
+      paragraphs.push(
+        isEn
+          ? `**Fundamental BTC (${fundBtc.overallBias})**: Spot **${spotTxt}**${chgTxt} · Bullish **${fundBtc.bullishProbability}%** vs Bearish **${fundBtc.bearishProbability}%** · Regime: *${fundBtc.regime}*.\n- 1D: **${h1d?.bias || '-'}** · 1W: **${h1w?.bias || '-'}** · 1M: **${h1m?.bias || '-'}**\n- Funding: ${ev.fundingRatePct ?? '-'}% · Fear & Greed: ${ev.fearGreedValue ?? '-'} (${ev.fearGreedLabel || '-'}) · IBIT ETF: ${ev.ibitChangePct ?? '-'}%`
+          : `**Fundamental BTC (${fundBtc.overallBias})**: Spot **${spotTxt}**${chgTxt} · Bullish **${fundBtc.bullishProbability}%** vs Bearish **${fundBtc.bearishProbability}%** · Rezim: *${fundBtc.regime}*.\n- 1D: **${h1d?.bias || '-'}** · 1W: **${h1w?.bias || '-'}** · 1M: **${h1m?.bias || '-'}**\n- Funding Rate: ${ev.fundingRatePct ?? '-'}% · Fear & Greed: ${ev.fearGreedValue ?? '-'} (${ev.fearGreedLabel || '-'}) · IBIT ETF: ${ev.ibitChangePct ?? '-'}%`
+      );
+    } else {
+      paragraphs.push(
+        isEn
+          ? `No **Fundamental BTC** snapshot is cached on this device yet. Switch the selector inside Fundamental Market to BTC once while online so I can read it.`
+          : `Belum ada data **Fundamental BTC** tersimpan di perangkat. Buka menu Fundamental lalu pilih BTC sekali saat online biar datanya tersimpan ke perangkat ya.`
+      );
+    }
+  }
+
+  if (wantsCycle && cycle) {
+    const shm = cycle.smartHeatmap
+      ? isEn
+        ? ` · Smart Heatmap: **${cycle.smartHeatmap.verdict}** (${cycle.smartHeatmap.heatScore})`
+        : ` · Smart Heatmap: **${cycle.smartHeatmap.verdict}** (skor ${cycle.smartHeatmap.heatScore})`
+      : '';
+    const smcTxt = cycle.latestSmcSignal
+      ? isEn
+        ? `\n- Latest SMC Signal: **${cycle.latestSmcSignal.direction}** (${cycle.latestSmcSignal.status})`
+        : `\n- Sinyal SMC terakhir: **${cycle.latestSmcSignal.direction}** (${cycle.latestSmcSignal.status})`
+      : '';
+    paragraphs.push(
+      isEn
+        ? `**Cycle & Confluence**: Macro Bias **${cycle.macroBias}** (source: ${cycle.macroBiasSource}) · Session **${cycle.activeSessionWib?.label || '-'}** · Lunar **${cycle.astronacciCycle?.lunarPhaseLabel || '-'}**${shm}${smcTxt}`
+        : `**Siklus & Confluence**: Bias Makro **${cycle.macroBias}** (mengikuti ${cycle.macroBiasSource}) · Sesi **${cycle.activeSessionWib?.label || '-'}** · Fase Bulan **${cycle.astronacciCycle?.lunarPhaseLabel || '-'}**${shm}${smcTxt}`
+    );
+  }
+
+  if (wantsJournal) {
     const gc = journal.growthComparison || null;
     const fp = journal.focusedPeriod || null;
     if (asksGrowthDelta && gc) {
@@ -2846,8 +3406,8 @@ export function buildOfflineAgentDeskReply(params: {
       const signPnl = gc.todayNetProfit >= 0 ? '+' : '';
       paragraphs.push(
         isEn
-          ? `Comparing your cumulative growth up to yesterday (**${gc.beforeTodayCumulativeGainPct}%**, equity ${sym}${gc.beforeTodayEquity}) vs today (**${gc.currentTotalGainPct}%**, equity ${sym}${gc.currentEquity}): today's **${gc.todayClosedTradesCount}** closed trade(s) (${signPnl}${sym}${gc.todayNetProfit}) changed your total cumulative growth by **${signDelta}${gc.todayCumulativeGainDeltaPct}%** (or **${signComp}${gc.todayCompoundedReturnPct}%** daily return relative to yesterday's closing equity).`
-          : `Perbandingan total growth jurnalmu sampai kemarin (**${gc.beforeTodayCumulativeGainPct}%**, ekuitas ${sym}${gc.beforeTodayEquity}) dengan hari ini (**${gc.currentTotalGainPct}%**, ekuitas ${sym}${gc.currentEquity}): dari **${gc.todayClosedTradesCount}** trade selesai hari ini (${signPnl}${sym}${gc.todayNetProfit}), **selisih total persen growth-nya adalah ${signDelta}${gc.todayCumulativeGainDeltaPct}%** (atau **${signComp}${gc.todayCompoundedReturnPct}%** jika dihitung sebagai return harian terhadap ekuitas penutupan kemarin).`
+          ? `Comparing your cumulative growth up to yesterday (**${gc.beforeTodayCumulativeGainPct}%**, equity ${sym}${gc.beforeTodayEquity}) vs today (**${gc.currentTotalGainPct}%**, equity ${sym}${gc.currentEquity}): today's **${gc.todayClosedTradesCount}** closed trade(s) (${signPnl}${sym}${gc.todayNetProfit}) changed your total cumulative growth by **${signDelta}${gc.todayCumulativeGainDeltaPct}%** (**${signComp}${gc.todayCompoundedReturnPct}%** daily return relative to yesterday's closing equity).`
+          : `Perbandingan total growth jurnalmu sampai kemarin (**${gc.beforeTodayCumulativeGainPct}%**, ekuitas ${sym}${gc.beforeTodayEquity}) dengan hari ini (**${gc.currentTotalGainPct}%**, ekuitas ${sym}${gc.currentEquity}): dari **${gc.todayClosedTradesCount}** trade selesai hari ini (${signPnl}${sym}${gc.todayNetProfit}), **selisih total persen growth-nya adalah ${signDelta}${gc.todayCumulativeGainDeltaPct}%** (atau **${signComp}${gc.todayCompoundedReturnPct}%** terhadap ekuitas penutupan kemarin).`
       );
     } else if (fp && fp.matchedFrom === 'current_message') {
       const signNet = fp.totalNetProfit >= 0 ? '+' : '';
@@ -2899,6 +3459,25 @@ export function buildOfflineAgentDeskReply(params: {
     });
   }
 
+  const hasCloudMarketDomain = wantsNews || wantsGoldFund || wantsBtcFund || wantsCycle;
+  const isOpenEndedReasoning =
+    /\b(kenapa|mengapa|apa\s+pengaruh|ngaruh|efeknya|menurutmu|pendapatmu|jelasin|jelaskan|maksudnya|kok\s+bisa|bingung|diskusi)\b/i.test(
+      q
+    );
+
+  // When cloud AI failed (HTTP 502/timeout) while user IS online, never silently impersonate an AI by dumping
+  // raw market template blocks. Either admit clearly or clearly label it as a brief saved snapshot peek!
+  if (params.isCloudFallback && hasCloudMarketDomain) {
+    const notice = isEn
+      ? isOpenEndedReasoning
+        ? `Live AI analysis didn't respond in time, so I can't reason through that deeply right now — here is the latest snapshot saved on your device:`
+        : `Live AI server didn't respond in time; here is the latest saved snapshot from your device:`
+      : isOpenEndedReasoning
+      ? `Server AI barusan belum merespons jadi saya belum bisa membahas analisis mendalamnya — tapi ini rangkuman singkat dari data terakhir di perangkatmu:`
+      : `Server AI barusan belum merespons, jadi sementara ini rangkuman dari data terakhir yang tersimpan di perangkatmu:`;
+    paragraphs.unshift(notice);
+  }
+
   return {
     content: paragraphs.join('\n\n'),
     mode: 'OFFLINE_LOCAL',
@@ -2915,12 +3494,12 @@ export function buildOfflineAgentDeskReply(params: {
         role: 'OFFLINE_ENGINE',
         divisionName: `${effectiveName} (Lokal)`,
         provider: 'offline',
-        model: 'human-local-v3',
-        action: isEn ? 'Local Assistant Summary' : 'Ringkasan Lokal Natural',
+        model: 'domain-local-v4',
+        action: isEn ? 'Local Assistant Summary' : 'Ringkasan Lokal Terpadu',
         status: 'fallback',
         summary: isEn
-          ? 'Replied naturally from synced device data.'
-          : 'Dijawab natural dari data terbaru di perangkat.',
+          ? 'Replied from synced device snapshots for the selected domain.'
+          : 'Dijawab langsung dari data terbaru perangkat sesuai domain pertanyaan.',
         latencyMs: Math.max(1, Date.now() - startedAt),
       },
     ],
@@ -2943,29 +3522,6 @@ export async function sendAgentDeskChatMessage(params: {
   const isOfflineMode = isNewsCycleOfflineMode();
   const isNavigatorOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
 
-  if (isOfflineMode || !isNavigatorOnline) {
-    return buildOfflineAgentDeskReply({
-      message: params.message,
-      trades: params.trades,
-      settings: params.settings,
-      language: params.language,
-      agentName: params.agentName,
-      persona: params.persona,
-      isCloudFallback: false,
-    });
-  }
-
-  // On-demand real-time background sync ONLY when user asks price or market/news questions
-  const syncNeed = classifyClientSyncNeed(params.message);
-  if (syncNeed.needsPrice || syncNeed.needsMarket) {
-    await syncAgentDeskLiveContext({
-      forcePrice: syncNeed.intentKind === 'LIVE_PRICE_CHECK',
-      syncMarketFeeds: syncNeed.needsMarket,
-      language: params.language,
-      onStatus: params.onSyncStatus,
-    });
-  }
-
   const compactHistory = params.history
     .filter(
       (m) =>
@@ -2982,6 +3538,31 @@ export async function sendAgentDeskChatMessage(params: {
       content: m.content.slice(0, 800),
     }));
 
+  if (isOfflineMode || !isNavigatorOnline) {
+    return buildOfflineAgentDeskReply({
+      message: params.message,
+      trades: params.trades,
+      settings: params.settings,
+      language: params.language,
+      agentName: params.agentName,
+      persona: params.persona,
+      isCloudFallback: false,
+      history: compactHistory,
+    });
+  }
+
+  // On-demand targeted sync ONLY for the specific market modules needed (never stall for BTC if asking FOMC, etc.)
+  const syncNeed = classifyClientSyncNeed(params.message, compactHistory);
+  if (syncNeed.needsPrice || syncNeed.needsMarket) {
+    await syncAgentDeskLiveContext({
+      forcePrice: syncNeed.intentKind === 'LIVE_PRICE_CHECK',
+      syncMarketFeeds: syncNeed.needsMarket,
+      domains: syncNeed.activeDomains,
+      language: params.language,
+      onStatus: params.onSyncStatus,
+    });
+  }
+
   const { context } = buildAgentDeskContext(params.trades, params.settings, params.language, {
     message: params.message,
     history: compactHistory,
@@ -2997,8 +3578,7 @@ export async function sendAgentDeskChatMessage(params: {
   };
 
   const candidates = getApiEndpointCandidates('/api/agent-desk/chat');
-  // Pure live price queries already have fresh TwelveData/Binance quote locally -> fail fast (7.5s) instead of waiting 26s!
-  const requestTimeoutMs = syncNeed.intentKind === 'LIVE_PRICE_CHECK' ? 7_500 : 26_000;
+  const requestTimeoutMs = syncNeed.intentKind === 'LIVE_PRICE_CHECK' ? 8_000 : 26_000;
 
   for (const url of candidates) {
     const res = await nativeAwarePostJson(url, payload, requestTimeoutMs);
@@ -3040,7 +3620,7 @@ export async function sendAgentDeskChatMessage(params: {
     }
   }
 
-  // Graceful human-toned local fallback (technical details stay silently inside Dev Diagnostics)
+  // Domain-aware local fallback so Journal / Trade News / Fundamental Gold & BTC / Cycle / Greetings still respond smoothly!
   return buildOfflineAgentDeskReply({
     message: params.message,
     trades: params.trades,
@@ -3049,6 +3629,7 @@ export async function sendAgentDeskChatMessage(params: {
     agentName: params.agentName,
     persona: params.persona,
     isCloudFallback: true,
+    history: compactHistory,
   });
 }
 

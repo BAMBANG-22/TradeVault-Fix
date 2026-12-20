@@ -22,6 +22,8 @@ import {
   isPrimaryHighImpactEvent,
   computeImpliedFedWatchFromMarketQuotes,
   createUnavailableFedWatchState,
+  usEasternWallTimeToUtcIso,
+  normalizeUsCalendarTimestampToUtcIso,
   mapRawTradingViewEventsToCalendarEvents,
   enrichCalendarEventsWithRawTradingViewActuals,
   isEventReleasedOrImminent,
@@ -205,23 +207,23 @@ export function parseForexFactoryXml(xmlText: string): Array<{
 
     if (!title || !country) continue;
 
-    // Parse MM-DD-YYYY + h:mma/p (UTC or EST) into ISO string
+    // Parse MM-DD-YYYY + h:mma/p (ForexFactory XML <time> is UTC; missing/All Day defaults to 08:30 America/New_York EST/EDT)
     let isoDate = datePart;
     const dateMatch = datePart.match(/^(\d{2})-(\d{2})-(\d{4})$/);
     if (dateMatch) {
       const [, mm, dd, yyyy] = dateMatch;
-      let hours = 13;
-      let minutes = 30;
       const timeMatch = timePart.match(/^(\d{1,2}):(\d{2})(am|pm)$/i);
       if (timeMatch) {
-        hours = parseInt(timeMatch[1], 10);
-        minutes = parseInt(timeMatch[2], 10);
+        let hours = parseInt(timeMatch[1], 10);
+        const minutes = parseInt(timeMatch[2], 10);
         const ampm = timeMatch[3].toLowerCase();
         if (ampm === 'pm' && hours < 12) hours += 12;
         if (ampm === 'am' && hours === 12) hours = 0;
+        const pad = (n: number) => String(n).padStart(2, '0');
+        isoDate = `${yyyy}-${mm}-${dd}T${pad(hours)}:${pad(minutes)}:00Z`;
+      } else {
+        isoDate = usEasternWallTimeToUtcIso(parseInt(yyyy, 10), parseInt(mm, 10), parseInt(dd, 10), 8, 30);
       }
-      const pad = (n: number) => String(n).padStart(2, '0');
-      isoDate = `${yyyy}-${mm}-${dd}T${pad(hours)}:${pad(minutes)}:00Z`;
     }
 
     items.push({
@@ -344,17 +346,9 @@ export async function fetchClientForexFactoryCalendar(): Promise<MacroCalendarEv
       const impact: 'High' | 'Medium' | 'Low' =
         rawImpact === 'High' ? 'High' : rawImpact === 'Low' ? 'Low' : 'Medium';
 
-      let isoDate = new Date().toISOString();
-      if (item.date) {
-        try {
-          const parsed = new Date(item.date);
-          if (!isNaN(parsed.getTime())) {
-            isoDate = parsed.toISOString();
-          }
-        } catch {
-          isoDate = String(item.date);
-        }
-      }
+      const isoDate = item.date
+        ? normalizeUsCalendarTimestampToUtcIso(String(item.date))
+        : new Date().toISOString();
 
       const evMs = new Date(isoDate).getTime();
       const isReleased = Number.isFinite(evMs) && evMs <= Date.now() + 2 * 60 * 1000;

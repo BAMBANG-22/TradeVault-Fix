@@ -168,8 +168,8 @@ export const PolymarketMacroSentimentPanel: React.FC<PolymarketMacroSentimentPan
           </div>
           <span className="text-xs text-[#526071] dark:text-[#929BA9] block">
             {tr(
-              'Hanya kontrak aktif mendatang (Gold, The Fed, Makro AS & Geopolitik) — terpisah 100% dari skor & hukum bias XAUUSD.',
-              'Upcoming active contracts only (Gold, Fed, US Macro & Geopolitics) — 100% isolated from XAUUSD bias rules and scoring.'
+              'Hanya kontrak aktif mendatang (Gold, The Fed, Makro AS & Geopolitik) — terpisah 100% dari skor & bias makro XAUUSD.',
+              'Upcoming active contracts only (Gold, Fed, US Macro & Geopolitics) — 100% isolated from XAUUSD macro scoring and bias.'
             )}
           </span>
         </div>

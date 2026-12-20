@@ -491,7 +491,7 @@ function buildDailyCsv(header: string, values: number[], startIso = '2026-11-01'
   for (const required of [
     '3 FOMC PILLARS',
     'DUAL-CHANNEL GEOPOLITICS & US OIL',
-    'PINDAH HALUAN',
+    'PERUBAHAN ARAH',
     'OFFICIAL STRUCTURAL ANCHORS',
     'DFII10',
     'WALCL',
@@ -605,7 +605,7 @@ function buildDailyCsv(header: string, values: number[], startIso = '2026-11-01'
     'Falling US10Y + intraday reversing US02Y must soften HAWKISH_OVERRIDE even if DXY ticks up slightly'
   );
 
-  console.log('✓ PASS [9]: Zero-contradiction FOMC!=CPI Pindah Haluan & Bond-Soften guards verified');
+  console.log('✓ PASS [9]: Zero-contradiction FOMC!=CPI Perubahan Arah & Bond-Soften guards verified');
 }
 
 console.log('\n=== ALL WAVE 2 MACRO UPGRADE TESTS PASSED ===');
